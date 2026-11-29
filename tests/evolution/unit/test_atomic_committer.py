@@ -1,5 +1,7 @@
 """AtomicStateCommitter integration tests against real SQLite."""
 
+import hashlib
+import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -18,6 +20,7 @@ from owl.evolution.domain.models import (
     ExecutionEvent,
     Run,
     TaskAttempt,
+    TaskDependency,
 )
 from owl.evolution.persistence import (
     AtomicStateCommitter,
@@ -165,6 +168,29 @@ def test_same_command_and_payload_is_idempotent(database):
     state = read_counts(database, run, task, attempt)
     assert state["events"] == 1
     assert state["run"].version == 1
+
+
+def test_empty_creation_fields_preserve_legacy_command_hash(database):
+    run, task, attempt = seed(database)
+    command = command_for(run, task, attempt)
+    legacy_payload = command.model_dump(mode="json")
+    for field in (
+        "create_tasks",
+        "create_dependencies",
+        "create_attempts",
+        "create_approvals",
+    ):
+        legacy_payload.pop(field)
+    canonical = json.dumps(
+        legacy_payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+    assert command.payload_hash() == hashlib.sha256(
+        canonical.encode("utf-8")
+    ).hexdigest()
 
 
 def test_same_command_id_with_different_payload_is_conflict(database):
@@ -315,6 +341,233 @@ def test_two_writers_with_same_version_have_one_winner(database):
     assert sum(isinstance(item, OptimisticLockError) for item in outcomes) == 1
     with RepositoryUnitOfWork(database, write=False) as uow:
         assert uow.runs.get(run.id).version == 1
+        assert len(uow.events.list_after(run.id)) == 1
+
+
+@pytest.mark.parametrize(
+    "fault_stage", ["after_task_inserts", "after_dependency_inserts"]
+)
+def test_cp1_graph_and_checkpoint_roll_back_together(database, fault_stage):
+    run, _, _ = seed(database)
+    parent = DurableTask(
+        run_id=run.id,
+        content="new parent",
+        original_content="new parent",
+    )
+    child = DurableTask(
+        run_id=run.id,
+        parent_task_id=parent.id,
+        content="new child",
+        original_content="new child",
+    )
+    dependency = TaskDependency(
+        run_id=run.id,
+        task_id=child.id,
+        depends_on_task_id=parent.id,
+    )
+    checkpoint = Checkpoint(
+        run_id=run.id,
+        sequence_no=1,
+        kind=CheckpointKind.DECOMPOSITION_COMMITTED,
+        payload_hash=HASH,
+        runtime_version=run.runtime_version,
+    )
+    command = TransitionCommand(
+        command_id=uid(),
+        run_id=run.id,
+        expected_version=run.version,
+        create_tasks=(parent, child),
+        create_dependencies=(dependency,),
+        event=ExecutionEvent(
+            run_id=run.id,
+            event_type="CP1",
+            source="ADAPTER",
+            dedupe_key=f"cp1:{parent.id}",
+        ),
+        checkpoint=checkpoint,
+    )
+
+    with pytest.raises(InjectedCommitFailure, match=fault_stage):
+        AtomicStateCommitter(database, fault_stage=fault_stage).commit(command)
+
+    with RepositoryUnitOfWork(database, write=False) as uow:
+        assert uow.tasks.get(run.id, parent.id) is None
+        assert uow.tasks.get(run.id, child.id) is None
+        assert uow.connection.execute(
+            "SELECT count(*) FROM task_dependencies WHERE run_id=?",
+            (run.id,),
+        ).fetchone()[0] == 0
+        assert uow.connection.execute(
+            "SELECT count(*) FROM execution_events WHERE run_id=?",
+            (run.id,),
+        ).fetchone()[0] == 0
+        assert uow.connection.execute(
+            "SELECT count(*) FROM checkpoints WHERE run_id=?",
+            (run.id,),
+        ).fetchone()[0] == 0
+        assert uow.connection.execute(
+            "SELECT count(*) FROM command_receipts WHERE run_id=?",
+            (run.id,),
+        ).fetchone()[0] == 0
+
+
+def test_cp1_duplicate_command_is_idempotent_and_payload_conflict(database):
+    run, _, _ = seed(database)
+    parent = DurableTask(
+        run_id=run.id,
+        content="parent",
+        original_content="parent",
+    )
+    command = TransitionCommand(
+        command_id=uid(),
+        run_id=run.id,
+        expected_version=run.version,
+        create_tasks=(parent,),
+        event=ExecutionEvent(
+            run_id=run.id,
+            event_type="CP1",
+            source="ADAPTER",
+            dedupe_key=f"cp1:{parent.id}",
+        ),
+    )
+    committer = AtomicStateCommitter(database)
+    first = committer.commit(command)
+    second = committer.commit(command)
+    assert second.already_applied
+    assert second.event_id == first.event_id
+
+    changed = command.model_copy(
+        update={
+            "create_tasks": (
+                parent.model_copy(update={"content": "changed"}),
+            )
+        }
+    )
+    with pytest.raises(CommandConflictError):
+        committer.commit(changed)
+    with RepositoryUnitOfWork(database, write=False) as uow:
+        assert uow.tasks.get(run.id, parent.id).content == "parent"
+        assert uow.connection.execute(
+            "SELECT count(*) FROM durable_tasks WHERE run_id=?",
+            (run.id,),
+        ).fetchone()[0] == 2
+
+
+def test_cp2_attempt_and_transition_roll_back_together(database):
+    run, _, _ = seed(database)
+    task = DurableTask(
+        run_id=run.id,
+        content="dispatch",
+        original_content="dispatch",
+        status=TaskStatus.READY,
+    )
+    attempt = TaskAttempt(
+        run_id=run.id,
+        task_id=task.id,
+        attempt_no=1,
+        worker_id=uid(),
+    )
+    checkpoint = Checkpoint(
+        run_id=run.id,
+        sequence_no=1,
+        kind=CheckpointKind.BEFORE_DISPATCH,
+        payload_hash=HASH,
+        runtime_version=run.runtime_version,
+    )
+    command = TransitionCommand(
+        command_id=uid(),
+        run_id=run.id,
+        expected_version=run.version,
+        create_tasks=(task,),
+        create_attempts=(attempt,),
+        projection_updates=(
+            ProjectionUpdate(
+                entity_type="task",
+                entity_id=task.id,
+                expected_status=TaskStatus.READY.value,
+                expected_version=task.version,
+                target_status=TaskStatus.DISPATCH_READY.value,
+            ),
+            ProjectionUpdate(
+                entity_type="attempt",
+                entity_id=attempt.id,
+                expected_status=AttemptStatus.CREATED.value,
+                target_status=AttemptStatus.DISPATCH_READY.value,
+            ),
+        ),
+        event=ExecutionEvent(
+            run_id=run.id,
+            task_id=task.id,
+            attempt_id=attempt.id,
+            event_type="CP2",
+            source="ADAPTER",
+            dedupe_key=f"cp2:{attempt.id}",
+        ),
+        checkpoint=checkpoint,
+    )
+
+    with pytest.raises(InjectedCommitFailure, match="after_attempt_inserts"):
+        AtomicStateCommitter(
+            database, fault_stage="after_attempt_inserts"
+        ).commit(command)
+
+    with RepositoryUnitOfWork(database, write=False) as uow:
+        assert uow.tasks.get(run.id, task.id) is None
+        assert uow.attempts.get(attempt.id) is None
+        assert uow.connection.execute(
+            "SELECT count(*) FROM execution_events WHERE run_id=?",
+            (run.id,),
+        ).fetchone()[0] == 0
+        assert uow.connection.execute(
+            "SELECT count(*) FROM checkpoints WHERE run_id=?",
+            (run.id,),
+        ).fetchone()[0] == 0
+        assert uow.connection.execute(
+            "SELECT count(*) FROM command_receipts WHERE run_id=?",
+            (run.id,),
+        ).fetchone()[0] == 0
+
+
+def test_concurrent_cp1_commands_do_not_leave_losing_graph(database):
+    run, _, _ = seed(database)
+
+    def graph_command(content):
+        task = DurableTask(
+            run_id=run.id,
+            content=content,
+            original_content=content,
+        )
+        return TransitionCommand(
+            command_id=uid(),
+            run_id=run.id,
+            expected_version=run.version,
+            create_tasks=(task,),
+            event=ExecutionEvent(
+                run_id=run.id,
+                event_type="CP1",
+                source="ADAPTER",
+                dedupe_key=f"cp1:{task.id}",
+            ),
+        )
+
+    commands = (graph_command("one"), graph_command("two"))
+
+    def submit(command):
+        try:
+            return AtomicStateCommitter(database).commit(command)
+        except Exception as exc:
+            return exc
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(submit, commands))
+
+    assert sum(not isinstance(item, Exception) for item in outcomes) == 1
+    assert sum(isinstance(item, OptimisticLockError) for item in outcomes) == 1
+    with RepositoryUnitOfWork(database, write=False) as uow:
+        assert uow.connection.execute(
+            "SELECT count(*) FROM durable_tasks WHERE run_id=?",
+            (run.id,),
+        ).fetchone()[0] == 2
         assert len(uow.events.list_after(run.id)) == 1
 
 

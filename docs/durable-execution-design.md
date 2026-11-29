@@ -80,7 +80,7 @@ CREATED → BLOCKED/READY → DISPATCH_READY → RUNNING → SUCCEEDED
 - planner/model/prompt schema version；
 - `TASK_DECOMPOSED` event 与 checkpoint。
 
-恢复：重建 CAMEL `Task` 树；校验 DAG；不再次调用 planner。若事务未提交，允许重新分解，但必须使用稳定 parent task id，upsert 防重复。
+恢复：重建 CAMEL `Task` 树；校验 DAG；不再次调用 planner。任务、依赖、状态、event、checkpoint 与 command receipt 在同一 SQLite transaction 中提交；事务失败时不留下孤立 child。未提交时才允许重新分解。
 
 ### CP2：任务分配之前 `BEFORE_DISPATCH`
 
@@ -95,7 +95,7 @@ CREATED → BLOCKED/READY → DISPATCH_READY → RUNNING → SUCCEEDED
 - 选择候选、评分和 Coordinator 决策；
 - checkpoint/event。
 
-commit 后才向 `TaskChannel` 投递。恢复看到 `DISPATCH_READY` 时，用同 attempt id 重新投递，不新建 attempt。
+commit 后才向 `TaskChannel` 投递。CAMEL 0.2.84 的 `_post_task` 会吞掉 channel 异常，因此 DurableWorkforce 必须观察实际 `post_task` 结果。channel 抛错不能证明任务未入队；同一事务将 attempt/task 标为 `UNKNOWN`、Run 转入审批并记录诊断。批准本身不解除该歧义，未完成外部核对前不自动重投。
 
 ### CP3：Worker 执行完成 `WORKER_RESULT_RECORDED`
 
@@ -203,14 +203,14 @@ run_id:event_type:task_id:attempt_no:semantic_version
 恢复器检查：
 
 - `RUNNING` attempt 且 heartbeat 过期 → `UNKNOWN`；
-- `DISPATCH_READY` → 可用原 attempt 重新投递；
+- 过期 lease 下的 `DISPATCH_READY` → `UNKNOWN`，审批后仅当 Worker 尚未开始且不存在 tool ledger 记录时才可恢复为 `READY`；channel 已报错的 dispatch outcome 仍需外部核对，不自动重投；
 - tool `RUNNING` 且 owner 消失 → `UNKNOWN`；
 - task `RUNNING` 但无 active attempt → 状态不一致，转 `UNKNOWN` 并记录诊断事件；
 - 完成 task 的 result/hash/artifact 缺失 → checkpoint 无效，回退或失败。
 
 UNKNOWN Attempt 分类：
 
-- `DISPATCH_UNCONFIRMED`：CP2 已提交但不知是否被 worker 领取；复用 attempt 重投。
+- `DISPATCH_UNCONFIRMED`：CP2 已提交但不知是否被 worker 领取；先审批，只有恢复流程能确认 worker 未开始时才以新 attempt 恢复；channel 报错但可能已入队时保持阻塞，直至外部核对。
 - `PROCESS_LOST_NO_SIDE_EFFECT`：worker 中断，ledger 无成功/未知副作用；可新 attempt 重试。
 - `RESULT_LOST_EFFECTS_KNOWN`：工具/文件/git 效果均可验证，但 worker result/CP3 丢失；合成恢复结果或让 Agent 只做总结，不重做副作用。
 - `SIDE_EFFECT_UNCONFIRMED`：存在 side-effect tool UNKNOWN；先 reconcile，不能自动重试。
@@ -227,7 +227,7 @@ UNKNOWN Attempt 分类：
 6. 用 latest valid checkpoint 的 watermark 校验当前 projection；checkpoint 后的 event 已反映到 projection，无需重放 CAMEL 内部动作。
 7. reconcile UNKNOWN，再恢复 dispatch。
 
-不能调用 `Workforce.restore_from_snapshot()` 恢复跨进程状态，因为其 `WorkforceSnapshot` 只存在内存且不含工具账本/in-flight 语义。
+不能调用 `Workforce.restore_from_snapshot()` 恢复跨进程状态，因为其 `WorkforceSnapshot` 只存在内存且不含工具账本/in-flight 语义。`interactive=True` 会进入该快照路径，DurableWorkforce 在入口及内部快照方法中 fail closed 拒绝；Worker membership 只接受已持久化且 ACTIVE 的注册项，CAMEL 动态添加 worker 的公开方法均禁用。
 
 ### 6.5 防止重复推进
 
@@ -335,14 +335,15 @@ SHA256(run_id | task_id | logical_operation | tool_name | tool_version | args_ha
 - `pause`：先将 Run 置 `PAUSING`，调用 `Workforce.pause()`；等待当前可中断边界后保存 `MANUAL_PAUSE`，再置 `PAUSED`。
 - 不可中断 side-effect tool 执行中不强杀；等完成/超时后归类结果。
 - `cancel`：禁止新 dispatch，drain in-flight；未完成 task 置 `CANCELLED`。强制 kill 后 active attempt/tool 为 `UNKNOWN`。
-- approval：持久 `Approval` 后 Run=`WAITING_APPROVAL`；重启不会丢失等待。
+- approval：持久 `Approval` 后 Run=`WAITING_APPROVAL`；决议通过原子提交记录状态、决议人、时间、理由、event 与 receipt。`APPROVED` 不授权盲目重放；显式 resume 会先 reconcile UNKNOWN，无法确认时保持审批阻塞。只有尚未开始执行的 dispatch attempt 才能在确认无 tool ledger 记录后重新排队。
 
 ## 10. 故障注入测试矩阵
 
 | crash 点 | 预期恢复 |
 |---|---|
 | 分解完成但 CP1 commit 前 | 重新分解并 upsert，无重复 child |
-| CP2 commit 后、channel post 前 | 同 attempt 重新投递 |
+| CP2 commit 后、channel post 前 | `UNKNOWN` 并审批；恢复流程确认 Worker 未开始后方可重新排队 |
+| channel post 抛错或结果未确认 | `UNKNOWN` 并审批；未经外部核对不自动重投 |
 | worker 开始、首次工具前 | attempt UNKNOWN→安全重试 |
 | side-effect tool 返回前进程退出 | tool UNKNOWN，reconcile/审批，不盲重试 |
 | worker 返回后、CP3 前 | 根据 tool ledger/reconcile 决定重跑或补记 |

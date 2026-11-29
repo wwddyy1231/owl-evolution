@@ -18,8 +18,12 @@ from owl.evolution.domain.enums import (
     WorkerStatus,
 )
 from owl.evolution.domain.models import (
+    Approval,
     Checkpoint,
+    DurableTask,
     ExecutionEvent,
+    TaskAttempt,
+    TaskDependency,
     UUIDString,
 )
 from owl.evolution.domain.transitions import (
@@ -65,12 +69,24 @@ class TransitionCommand(BaseModel):
     command_id: UUIDString
     run_id: UUIDString
     expected_version: int = Field(ge=0)
+    create_tasks: tuple[DurableTask, ...] = ()
+    create_dependencies: tuple[TaskDependency, ...] = ()
+    create_attempts: tuple[TaskAttempt, ...] = ()
+    create_approvals: tuple[Approval, ...] = ()
     projection_updates: tuple[ProjectionUpdate, ...] = ()
     event: ExecutionEvent
     checkpoint: Optional[Checkpoint] = None
 
     def payload_hash(self) -> str:
         payload = self.model_dump(mode="json")
+        for field in (
+            "create_tasks",
+            "create_dependencies",
+            "create_attempts",
+            "create_approvals",
+        ):
+            if not payload[field]:
+                payload.pop(field)
         canonical = json.dumps(
             payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         )
@@ -143,6 +159,50 @@ class AtomicStateCommitter:
                 raise OptimisticLockError(
                     f"run expected version {command.expected_version}, found {run.version}"
                 )
+
+            for task in command.create_tasks:
+                if task.run_id != command.run_id:
+                    raise ValueError("created task belongs to a different run")
+                uow.tasks.create(task)
+            self._fault("after_task_inserts")
+
+            for dependency in command.create_dependencies:
+                if dependency.run_id != command.run_id:
+                    raise ValueError(
+                        "created dependency belongs to a different run"
+                    )
+                if uow.tasks.get(command.run_id, dependency.task_id) is None:
+                    raise KeyError(
+                        f"dependency task {dependency.task_id} does not exist"
+                    )
+                if (
+                    uow.tasks.get(command.run_id, dependency.depends_on_task_id)
+                    is None
+                ):
+                    raise KeyError(
+                        "dependency target "
+                        f"{dependency.depends_on_task_id} does not exist"
+                    )
+                uow.tasks.upsert_graph([], [dependency])
+            self._fault("after_dependency_inserts")
+
+            for attempt in command.create_attempts:
+                if attempt.run_id != command.run_id:
+                    raise ValueError("created attempt belongs to a different run")
+                if uow.tasks.get(command.run_id, attempt.task_id) is None:
+                    raise KeyError(
+                        f"attempt task {attempt.task_id} does not exist"
+                    )
+                uow.attempts.create(attempt)
+            self._fault("after_attempt_inserts")
+
+            for approval in command.create_approvals:
+                if approval.run_id != command.run_id:
+                    raise ValueError(
+                        "created approval belongs to a different run"
+                    )
+                uow.approvals.request(approval)
+            self._fault("after_approval_inserts")
 
             new_versions: dict[str, int] = {}
             run_update = None
