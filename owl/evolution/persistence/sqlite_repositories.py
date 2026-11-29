@@ -1,0 +1,476 @@
+"""SQLite implementations of the Evolution repository contracts."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime, timezone
+from typing import Any, Optional, TypeVar
+
+from owl.evolution.domain.enums import RunStatus, TaskStatus
+from owl.evolution.domain.models import (
+    Approval,
+    Artifact,
+    Checkpoint,
+    DomainModel,
+    DurableTask,
+    ExecutionEvent,
+    Run,
+    RunWorker,
+    TaskAttempt,
+    TaskDependency,
+    ToolExecution,
+    WorkerMetrics,
+    WorkerSpec,
+)
+
+ModelT = TypeVar("ModelT", bound=DomainModel)
+
+
+class OptimisticLockError(RuntimeError):
+    pass
+
+
+def _json_dump(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _values(model: DomainModel, json_fields: set[str] = frozenset()) -> dict[str, Any]:
+    data = model.model_dump(mode="json")
+    for field in json_fields:
+        value = data[field]
+        data[field] = None if value is None else _json_dump(value)
+    return data
+
+
+def _model(
+    model_type: type[ModelT],
+    row: sqlite3.Row,
+    *,
+    json_fields: set[str] = frozenset(),
+    renames: dict[str, str] | None = None,
+) -> ModelT:
+    data = dict(row)
+    for database_name, model_name in (renames or {}).items():
+        data[model_name] = data.pop(database_name)
+    for field in json_fields:
+        if data.get(field) is not None:
+            data[field] = json.loads(data[field])
+    return model_type.model_validate(data)
+
+
+def _insert(connection: sqlite3.Connection, table: str, data: dict[str, Any]) -> None:
+    columns = ",".join(data)
+    placeholders = ",".join("?" for _ in data)
+    connection.execute(
+        f"INSERT INTO {table} ({columns}) VALUES ({placeholders})",
+        tuple(data.values()),
+    )
+
+
+def _replace_with_cas(
+    connection: sqlite3.Connection,
+    table: str,
+    data: dict[str, Any],
+    where: str,
+    where_values: tuple[Any, ...],
+) -> None:
+    assignments = ",".join(f"{column}=?" for column in data)
+    cursor = connection.execute(
+        f"UPDATE {table} SET {assignments} WHERE {where}",
+        tuple(data.values()) + where_values,
+    )
+    if cursor.rowcount != 1:
+        raise OptimisticLockError(f"concurrent update for {table}")
+
+
+class SQLiteRunRepository:
+    _JSON = {"config_json"}
+
+    def __init__(self, connection: sqlite3.Connection):
+        self.connection = connection
+
+    def create(self, run: Run) -> None:
+        _insert(self.connection, "runs", _values(run, self._JSON))
+
+    def get(self, run_id: str) -> Optional[Run]:
+        row = self.connection.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+        return None if row is None else _model(Run, row, json_fields=self._JSON)
+
+    def update(self, run: Run, expected_version: int) -> None:
+        data = _values(run, self._JSON)
+        data.pop("id")
+        _replace_with_cas(
+            self.connection,
+            "runs",
+            data,
+            "id=? AND version=?",
+            (run.id, expected_version),
+        )
+
+    def delete(self, run_id: str) -> None:
+        self.connection.execute("DELETE FROM runs WHERE id=?", (run_id,))
+
+    def list_recoverable(self) -> list[Run]:
+        terminal = (RunStatus.SUCCEEDED.value, RunStatus.FAILED.value, RunStatus.CANCELLED.value)
+        rows = self.connection.execute(
+            "SELECT * FROM runs WHERE status NOT IN (?,?,?) ORDER BY created_at", terminal
+        ).fetchall()
+        return [_model(Run, row, json_fields=self._JSON) for row in rows]
+
+    def claim_lease(
+        self, run_id: str, owner_id: str, expires_at: datetime, expected_version: int
+    ) -> Run:
+        now = datetime.now(timezone.utc).isoformat()
+        cursor = self.connection.execute(
+            "UPDATE runs SET owner_id=?,lease_expires_at=?,version=version+1,updated_at=? "
+            "WHERE id=? AND version=? AND "
+            "(owner_id IS NULL OR lease_expires_at < ? OR owner_id=?)",
+            (owner_id, expires_at.isoformat(), now, run_id, expected_version, now, owner_id),
+        )
+        if cursor.rowcount != 1:
+            raise OptimisticLockError("run lease claim conflict")
+        return self.get(run_id)  # type: ignore[return-value]
+
+    def renew_lease(
+        self, run_id: str, owner_id: str, expires_at: datetime, expected_version: int
+    ) -> Run:
+        now = datetime.now(timezone.utc).isoformat()
+        cursor = self.connection.execute(
+            "UPDATE runs SET lease_expires_at=?,version=version+1,updated_at=? "
+            "WHERE id=? AND owner_id=? AND version=?",
+            (expires_at.isoformat(), now, run_id, owner_id, expected_version),
+        )
+        if cursor.rowcount != 1:
+            raise OptimisticLockError("run lease renewal conflict")
+        return self.get(run_id)  # type: ignore[return-value]
+
+
+class SQLiteTaskRepository:
+    _JSON = {"additional_info_json"}
+
+    def __init__(self, connection: sqlite3.Connection):
+        self.connection = connection
+
+    def create(self, task: DurableTask) -> None:
+        _insert(self.connection, "durable_tasks", _values(task, self._JSON))
+
+    def get(self, run_id: str, task_id: str) -> Optional[DurableTask]:
+        row = self.connection.execute(
+            "SELECT * FROM durable_tasks WHERE run_id=? AND id=?", (run_id, task_id)
+        ).fetchone()
+        return None if row is None else _model(DurableTask, row, json_fields=self._JSON)
+
+    def update(self, task: DurableTask, expected_version: int) -> None:
+        data = _values(task, self._JSON)
+        data.pop("id")
+        data.pop("run_id")
+        _replace_with_cas(
+            self.connection,
+            "durable_tasks",
+            data,
+            "run_id=? AND id=? AND version=?",
+            (task.run_id, task.id, expected_version),
+        )
+
+    def delete(self, run_id: str, task_id: str) -> None:
+        self.connection.execute(
+            "DELETE FROM durable_tasks WHERE run_id=? AND id=?", (run_id, task_id)
+        )
+
+    def upsert_graph(
+        self, tasks: list[DurableTask], dependencies: list[TaskDependency]
+    ) -> None:
+        for task in tasks:
+            data = _values(task, self._JSON)
+            columns = ",".join(data)
+            placeholders = ",".join("?" for _ in data)
+            updates = ",".join(
+                f"{column}=excluded.{column}" for column in data if column not in {"id", "run_id"}
+            )
+            self.connection.execute(
+                f"INSERT INTO durable_tasks ({columns}) VALUES ({placeholders}) "
+                f"ON CONFLICT(run_id,id) DO UPDATE SET {updates}",
+                tuple(data.values()),
+            )
+        for dependency in dependencies:
+            _insert(self.connection, "task_dependencies", _values(dependency))
+
+    def list_by_run(self, run_id: str) -> list[DurableTask]:
+        rows = self.connection.execute(
+            "SELECT * FROM durable_tasks WHERE run_id=? ORDER BY position,created_at", (run_id,)
+        ).fetchall()
+        return [_model(DurableTask, row, json_fields=self._JSON) for row in rows]
+
+    def list_ready(self, run_id: str) -> list[DurableTask]:
+        rows = self.connection.execute(
+            "SELECT * FROM durable_tasks WHERE run_id=? AND status=? ORDER BY position",
+            (run_id, TaskStatus.READY.value),
+        ).fetchall()
+        return [_model(DurableTask, row, json_fields=self._JSON) for row in rows]
+
+
+class SQLiteAttemptRepository:
+    _JSON = {"input_json", "token_usage_json"}
+
+    def __init__(self, connection: sqlite3.Connection):
+        self.connection = connection
+
+    def create(self, attempt: TaskAttempt) -> None:
+        _insert(self.connection, "task_attempts", _values(attempt, self._JSON))
+
+    def get(self, attempt_id: str) -> Optional[TaskAttempt]:
+        row = self.connection.execute(
+            "SELECT * FROM task_attempts WHERE id=?", (attempt_id,)
+        ).fetchone()
+        return None if row is None else _model(TaskAttempt, row, json_fields=self._JSON)
+
+    def update(self, attempt: TaskAttempt, expected_status: str | None = None) -> None:
+        data = _values(attempt, self._JSON)
+        data.pop("id")
+        where = "id=?" + (" AND status=?" if expected_status is not None else "")
+        values = (attempt.id,) + ((expected_status,) if expected_status is not None else ())
+        _replace_with_cas(self.connection, "task_attempts", data, where, values)
+
+    def delete(self, attempt_id: str) -> None:
+        self.connection.execute("DELETE FROM task_attempts WHERE id=?", (attempt_id,))
+
+    def list_by_task(self, task_id: str) -> list[TaskAttempt]:
+        rows = self.connection.execute(
+            "SELECT * FROM task_attempts WHERE task_id=? ORDER BY attempt_no", (task_id,)
+        ).fetchall()
+        return [_model(TaskAttempt, row, json_fields=self._JSON) for row in rows]
+
+
+class SQLiteEventRepository:
+    _JSON = {"payload_json"}
+
+    def __init__(self, connection: sqlite3.Connection):
+        self.connection = connection
+
+    def append(self, event: ExecutionEvent) -> ExecutionEvent:
+        data = _values(event, self._JSON)
+        if data["id"] is None:
+            data.pop("id")
+        columns = ",".join(data)
+        placeholders = ",".join("?" for _ in data)
+        cursor = self.connection.execute(
+            f"INSERT INTO execution_events ({columns}) VALUES ({placeholders})",
+            tuple(data.values()),
+        )
+        return event.model_copy(update={"id": cursor.lastrowid})
+
+    def get(self, event_id: str) -> Optional[ExecutionEvent]:
+        row = self.connection.execute(
+            "SELECT * FROM execution_events WHERE event_id=?", (event_id,)
+        ).fetchone()
+        return None if row is None else _model(ExecutionEvent, row, json_fields=self._JSON)
+
+    def list_after(self, run_id: str, after_id: int = 0) -> list[ExecutionEvent]:
+        rows = self.connection.execute(
+            "SELECT * FROM execution_events WHERE run_id=? AND id>? ORDER BY id",
+            (run_id, after_id),
+        ).fetchall()
+        return [_model(ExecutionEvent, row, json_fields=self._JSON) for row in rows]
+
+
+class SQLiteCheckpointRepository:
+    _JSON = {"payload_json"}
+
+    def __init__(self, connection: sqlite3.Connection):
+        self.connection = connection
+
+    def save(self, checkpoint: Checkpoint) -> None:
+        _insert(self.connection, "checkpoints", _values(checkpoint, self._JSON))
+
+    def get(self, checkpoint_id: str) -> Optional[Checkpoint]:
+        row = self.connection.execute(
+            "SELECT * FROM checkpoints WHERE id=?", (checkpoint_id,)
+        ).fetchone()
+        return None if row is None else _model(Checkpoint, row, json_fields=self._JSON)
+
+    def get_latest_valid(self, run_id: str) -> Optional[Checkpoint]:
+        row = self.connection.execute(
+            "SELECT * FROM checkpoints WHERE run_id=? AND is_valid=1 "
+            "ORDER BY sequence_no DESC LIMIT 1",
+            (run_id,),
+        ).fetchone()
+        return None if row is None else _model(Checkpoint, row, json_fields=self._JSON)
+
+
+class SQLiteToolExecutionRepository:
+    _JSON = {"args_json", "result_json"}
+
+    def __init__(self, connection: sqlite3.Connection):
+        self.connection = connection
+
+    def plan(self, execution: ToolExecution) -> None:
+        _insert(self.connection, "tool_executions", _values(execution, self._JSON))
+
+    def get(self, execution_id: str) -> Optional[ToolExecution]:
+        row = self.connection.execute(
+            "SELECT * FROM tool_executions WHERE id=?", (execution_id,)
+        ).fetchone()
+        return None if row is None else _model(ToolExecution, row, json_fields=self._JSON)
+
+    def update(self, execution: ToolExecution, expected_status: str | None = None) -> None:
+        data = _values(execution, self._JSON)
+        data.pop("id")
+        where = "id=?" + (" AND status=?" if expected_status is not None else "")
+        values = (execution.id,) + ((expected_status,) if expected_status is not None else ())
+        _replace_with_cas(self.connection, "tool_executions", data, where, values)
+
+    def delete(self, execution_id: str) -> None:
+        self.connection.execute("DELETE FROM tool_executions WHERE id=?", (execution_id,))
+
+    def find_by_key(
+        self, run_id: str, tool_name: str, idempotency_key: str
+    ) -> Optional[ToolExecution]:
+        row = self.connection.execute(
+            "SELECT * FROM tool_executions WHERE run_id=? AND tool_name=? "
+            "AND idempotency_key=?",
+            (run_id, tool_name, idempotency_key),
+        ).fetchone()
+        return None if row is None else _model(ToolExecution, row, json_fields=self._JSON)
+
+
+class SQLiteWorkerRepository:
+    _SPEC_JSON = {
+        "capabilities", "supported_task_types", "tools", "model", "cost",
+        "concurrency", "permissions", "cold_start_prior",
+    }
+    _SPEC_RENAMES = {
+        "capabilities_json": "capabilities",
+        "supported_task_types_json": "supported_task_types",
+        "tools_json": "tools",
+        "model_json": "model",
+        "cost_json": "cost",
+        "concurrency_json": "concurrency",
+        "permissions_json": "permissions",
+        "cold_start_prior_json": "cold_start_prior",
+    }
+
+    def __init__(self, connection: sqlite3.Connection):
+        self.connection = connection
+
+    def _spec_values(self, spec: WorkerSpec) -> dict[str, Any]:
+        data = spec.model_dump(mode="json")
+        for field in self._SPEC_JSON:
+            data[f"{field}_json"] = _json_dump(data.pop(field))
+        return data
+
+    def register(self, spec: WorkerSpec) -> None:
+        _insert(self.connection, "worker_specs", self._spec_values(spec))
+
+    def get_spec(self, spec_id: str, version: int) -> Optional[WorkerSpec]:
+        row = self.connection.execute(
+            "SELECT * FROM worker_specs WHERE id=? AND version=?", (spec_id, version)
+        ).fetchone()
+        return None if row is None else _model(
+            WorkerSpec,
+            row,
+            json_fields=self._SPEC_JSON,
+            renames=self._SPEC_RENAMES,
+        )
+
+    def add_to_run(self, worker: RunWorker) -> None:
+        _insert(self.connection, "run_workers", _values(worker))
+
+    def get_run_worker(self, worker_id: str) -> Optional[RunWorker]:
+        row = self.connection.execute(
+            "SELECT * FROM run_workers WHERE id=?", (worker_id,)
+        ).fetchone()
+        return None if row is None else _model(RunWorker, row)
+
+    def update_run_worker(self, worker: RunWorker, expected_version: int) -> None:
+        data = _values(worker)
+        data.pop("id")
+        _replace_with_cas(
+            self.connection,
+            "run_workers",
+            data,
+            "id=? AND version=?",
+            (worker.id, expected_version),
+        )
+
+    def update_metrics(self, metrics: WorkerMetrics) -> None:
+        data = _values(metrics)
+        columns = ",".join(data)
+        placeholders = ",".join("?" for _ in data)
+        updates = ",".join(
+            f"{column}=excluded.{column}"
+            for column in data
+            if column not in {"id", "worker_spec_id", "worker_spec_version", "task_type"}
+        )
+        self.connection.execute(
+            f"INSERT INTO worker_metrics ({columns}) VALUES ({placeholders}) "
+            f"ON CONFLICT(worker_spec_id,worker_spec_version,task_type) DO UPDATE SET {updates}",
+            tuple(data.values()),
+        )
+
+    def get_metrics(
+        self, spec_id: str, version: int, task_type: str
+    ) -> Optional[WorkerMetrics]:
+        row = self.connection.execute(
+            "SELECT * FROM worker_metrics WHERE worker_spec_id=? "
+            "AND worker_spec_version=? AND task_type=?",
+            (spec_id, version, task_type),
+        ).fetchone()
+        return None if row is None else _model(WorkerMetrics, row)
+
+
+class SQLiteApprovalRepository:
+    def __init__(self, connection: sqlite3.Connection):
+        self.connection = connection
+
+    def request(self, approval: Approval) -> None:
+        _insert(self.connection, "approvals", _values(approval))
+
+    def get(self, approval_id: str) -> Optional[Approval]:
+        row = self.connection.execute(
+            "SELECT * FROM approvals WHERE id=?", (approval_id,)
+        ).fetchone()
+        return None if row is None else _model(Approval, row)
+
+    def resolve(self, approval: Approval, expected_status: str = "PENDING") -> None:
+        data = _values(approval)
+        data.pop("id")
+        _replace_with_cas(
+            self.connection,
+            "approvals",
+            data,
+            "id=? AND status=?",
+            (approval.id, expected_status),
+        )
+
+    def list_pending(self, run_id: str) -> list[Approval]:
+        rows = self.connection.execute(
+            "SELECT * FROM approvals WHERE run_id=? AND status='PENDING' ORDER BY created_at",
+            (run_id,),
+        ).fetchall()
+        return [_model(Approval, row) for row in rows]
+
+
+class SQLiteArtifactRepository:
+    _JSON = {"metadata_json"}
+
+    def __init__(self, connection: sqlite3.Connection):
+        self.connection = connection
+
+    def create(self, artifact: Artifact) -> None:
+        _insert(self.connection, "artifacts", _values(artifact, self._JSON))
+
+    def get(self, artifact_id: str) -> Optional[Artifact]:
+        row = self.connection.execute(
+            "SELECT * FROM artifacts WHERE id=?", (artifact_id,)
+        ).fetchone()
+        return None if row is None else _model(Artifact, row, json_fields=self._JSON)
+
+    def list_by_run(self, run_id: str) -> list[Artifact]:
+        rows = self.connection.execute(
+            "SELECT * FROM artifacts WHERE run_id=? ORDER BY created_at", (run_id,)
+        ).fetchall()
+        return [_model(Artifact, row, json_fields=self._JSON) for row in rows]
+
+    def delete(self, artifact_id: str) -> None:
+        self.connection.execute("DELETE FROM artifacts WHERE id=?", (artifact_id,))

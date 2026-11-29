@@ -1,0 +1,327 @@
+"""AtomicStateCommitter integration tests against real SQLite."""
+
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+
+from owl.evolution.domain.enums import (
+    AttemptStatus,
+    CheckpointKind,
+    TaskStatus,
+)
+from owl.evolution.domain.models import (
+    Checkpoint,
+    DurableTask,
+    ExecutionEvent,
+    Run,
+    TaskAttempt,
+)
+from owl.evolution.persistence import (
+    AtomicStateCommitter,
+    CommandConflictError,
+    InjectedCommitFailure,
+    OptimisticLockError,
+    ProjectionUpdate,
+    RepositoryUnitOfWork,
+    SQLiteConfig,
+    TransitionCommand,
+    migrate,
+)
+from owl.evolution.domain.transitions import IllegalTransitionError
+
+HASH = "b" * 64
+
+
+def uid() -> str:
+    return str(uuid4())
+
+
+@pytest.fixture
+def database():
+    path = Path(f"t2-commit-{uuid4()}.db")
+    config = SQLiteConfig(path)
+    migrate(config)
+    yield config
+    for suffix in ("", "-wal", "-shm"):
+        Path(f"{path}{suffix}").unlink(missing_ok=True)
+
+
+def seed(database):
+    run = Run(goal="atomic", runtime_version="test")
+    task = DurableTask(
+        run_id=run.id,
+        content="work",
+        original_content="work",
+        status=TaskStatus.RUNNING,
+    )
+    attempt = TaskAttempt(
+        run_id=run.id,
+        task_id=task.id,
+        attempt_no=1,
+        worker_id=uid(),
+        status=AttemptStatus.RUNNING,
+    )
+    with RepositoryUnitOfWork(database) as uow:
+        uow.runs.create(run)
+        uow.tasks.create(task)
+        uow.attempts.create(attempt)
+    return run, task, attempt
+
+
+def command_for(run, task, attempt, *, command_id=None, checkpoint=True, suffix=""):
+    event = ExecutionEvent(
+        run_id=run.id,
+        task_id=task.id,
+        attempt_id=attempt.id,
+        event_type="WORKER_RESULT_RECORDED",
+        source="ADAPTER",
+        dedupe_key=f"result:{attempt.id}{suffix}",
+        payload_json={"result": "ok"},
+    )
+    cp = (
+        Checkpoint(
+            run_id=run.id,
+            task_id=task.id,
+            attempt_id=attempt.id,
+            sequence_no=1,
+            kind=CheckpointKind.WORKER_RESULT_RECORDED,
+            payload_json={"attempt": attempt.id},
+            payload_hash=HASH,
+            runtime_version="test",
+        )
+        if checkpoint
+        else None
+    )
+    return TransitionCommand(
+        command_id=command_id or uid(),
+        run_id=run.id,
+        expected_version=run.version,
+        projection_updates=(
+            ProjectionUpdate(
+                entity_type="attempt",
+                entity_id=attempt.id,
+                expected_status="RUNNING",
+                target_status="SUCCEEDED",
+                values={"output": "ok"},
+            ),
+            ProjectionUpdate(
+                entity_type="task",
+                entity_id=task.id,
+                expected_status="RUNNING",
+                expected_version=0,
+                target_status="SUCCEEDED",
+                values={"result": "ok"},
+            ),
+        ),
+        event=event,
+        checkpoint=cp,
+    )
+
+
+def read_counts(database, run, task, attempt):
+    with RepositoryUnitOfWork(database, write=False) as uow:
+        return {
+            "run": uow.runs.get(run.id),
+            "task": uow.tasks.get(run.id, task.id),
+            "attempt": uow.attempts.get(attempt.id),
+            "events": len(uow.events.list_after(run.id)),
+            "checkpoint": uow.checkpoints.get_latest_valid(run.id),
+            "receipts": uow.connection.execute(
+                "SELECT count(*) FROM command_receipts"
+            ).fetchone()[0],
+        }
+
+
+def test_projection_event_checkpoint_and_receipt_commit_atomically(database):
+    run, task, attempt = seed(database)
+    command = command_for(run, task, attempt)
+
+    receipt = AtomicStateCommitter(database).commit(command)
+    state = read_counts(database, run, task, attempt)
+
+    assert not receipt.already_applied
+    assert receipt.new_versions == {"task:" + task.id: 1, "run": 1}
+    assert receipt.checkpoint_id == command.checkpoint.id
+    assert state["run"].version == 1
+    assert state["task"].status is TaskStatus.SUCCEEDED
+    assert state["attempt"].status is AttemptStatus.SUCCEEDED
+    assert state["events"] == 1
+    assert state["checkpoint"] == command.checkpoint
+    assert state["receipts"] == 1
+
+
+def test_same_command_and_payload_is_idempotent(database):
+    run, task, attempt = seed(database)
+    command = command_for(run, task, attempt)
+    first = AtomicStateCommitter(database).commit(command)
+    second = AtomicStateCommitter(database).commit(command)
+
+    assert not first.already_applied
+    assert second.already_applied
+    assert second.event_id == first.event_id
+    state = read_counts(database, run, task, attempt)
+    assert state["events"] == 1
+    assert state["run"].version == 1
+
+
+def test_same_command_id_with_different_payload_is_conflict(database):
+    run, task, attempt = seed(database)
+    command_id = uid()
+    first = command_for(run, task, attempt, command_id=command_id)
+    AtomicStateCommitter(database).commit(first)
+    changed = first.model_copy(
+        update={
+            "event": first.event.model_copy(
+                update={"payload_json": {"result": "different"}}
+            )
+        }
+    )
+    with pytest.raises(CommandConflictError):
+        AtomicStateCommitter(database).commit(changed)
+
+
+def test_expected_version_conflict_does_not_write(database):
+    run, task, attempt = seed(database)
+    command = command_for(run, task, attempt).model_copy(
+        update={"expected_version": 4}
+    )
+    with pytest.raises(OptimisticLockError):
+        AtomicStateCommitter(database).commit(command)
+    state = read_counts(database, run, task, attempt)
+    assert state["events"] == state["receipts"] == 0
+    assert state["task"].status is TaskStatus.RUNNING
+
+
+def test_illegal_projection_transition_rolls_back(database):
+    run, task, attempt = seed(database)
+    command = command_for(run, task, attempt)
+    bad_update = command.projection_updates[1].model_copy(
+        update={"target_status": "CREATED"}
+    )
+    command = command.model_copy(
+        update={"projection_updates": (command.projection_updates[0], bad_update)}
+    )
+    with pytest.raises(IllegalTransitionError):
+        AtomicStateCommitter(database).commit(command)
+    state = read_counts(database, run, task, attempt)
+    assert state["attempt"].status is AttemptStatus.RUNNING
+    assert state["events"] == state["receipts"] == 0
+
+
+@pytest.mark.parametrize("protected_field", ["id", "run_id", "status", "version"])
+def test_projection_cannot_replace_protected_task_fields(database, protected_field):
+    run, task, attempt = seed(database)
+    command = command_for(run, task, attempt)
+    replacement = 8 if protected_field == "version" else uid()
+    task_update = command.projection_updates[1].model_copy(
+        update={"values": {protected_field: replacement}}
+    )
+    command = command.model_copy(
+        update={"projection_updates": (command.projection_updates[0], task_update)}
+    )
+
+    with pytest.raises(ValueError, match="protected fields"):
+        AtomicStateCommitter(database).commit(command)
+
+    state = read_counts(database, run, task, attempt)
+    assert state["attempt"].status is AttemptStatus.RUNNING
+    assert state["task"].status is TaskStatus.RUNNING
+    assert state["events"] == state["receipts"] == 0
+
+
+@pytest.mark.parametrize(
+    "fault_stage",
+    ["after_projection", "after_event", "after_checkpoint", "before_receipt"],
+)
+def test_fault_injection_rolls_back_the_entire_transaction(database, fault_stage):
+    run, task, attempt = seed(database)
+    command = command_for(run, task, attempt)
+    with pytest.raises(InjectedCommitFailure, match=fault_stage):
+        AtomicStateCommitter(database, fault_stage=fault_stage).commit(command)
+
+    state = read_counts(database, run, task, attempt)
+    assert state["run"].version == 0
+    assert state["task"].status is TaskStatus.RUNNING
+    assert state["attempt"].status is AttemptStatus.RUNNING
+    assert state["events"] == 0
+    assert state["checkpoint"] is None
+    assert state["receipts"] == 0
+
+
+def test_event_unique_failure_rolls_back_projection(database):
+    run, task, attempt = seed(database)
+    duplicate_event = ExecutionEvent(
+        run_id=run.id,
+        event_type="EXISTING",
+        source="USER",
+        dedupe_key="duplicate",
+    )
+    with RepositoryUnitOfWork(database) as uow:
+        uow.events.append(duplicate_event)
+    command = command_for(run, task, attempt, checkpoint=False)
+    command = command.model_copy(
+        update={
+            "event": command.event.model_copy(update={"dedupe_key": "duplicate"})
+        }
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        AtomicStateCommitter(database).commit(command)
+    state = read_counts(database, run, task, attempt)
+    assert state["run"].version == 0
+    assert state["task"].status is TaskStatus.RUNNING
+    assert state["events"] == 1
+    assert state["receipts"] == 0
+
+
+def test_checkpoint_unique_failure_rolls_back_projection_and_event(database):
+    run, task, attempt = seed(database)
+    existing = Checkpoint(
+        run_id=run.id,
+        sequence_no=1,
+        kind=CheckpointKind.BEFORE_DISPATCH,
+        payload_hash=HASH,
+        runtime_version="test",
+    )
+    with RepositoryUnitOfWork(database) as uow:
+        uow.checkpoints.save(existing)
+    command = command_for(run, task, attempt)
+    with pytest.raises(sqlite3.IntegrityError):
+        AtomicStateCommitter(database).commit(command)
+    state = read_counts(database, run, task, attempt)
+    assert state["run"].version == 0
+    assert state["attempt"].status is AttemptStatus.RUNNING
+    assert state["events"] == 0
+    assert state["checkpoint"] == existing
+
+
+def test_two_writers_with_same_version_have_one_winner(database):
+    run, task, attempt = seed(database)
+    first = command_for(run, task, attempt, suffix=":one")
+    second = command_for(run, task, attempt, suffix=":two", checkpoint=False)
+
+    def submit(command):
+        try:
+            return AtomicStateCommitter(database).commit(command)
+        except Exception as exc:
+            return exc
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(submit, [first, second]))
+
+    assert sum(not isinstance(item, Exception) for item in outcomes) == 1
+    assert sum(isinstance(item, OptimisticLockError) for item in outcomes) == 1
+    with RepositoryUnitOfWork(database, write=False) as uow:
+        assert uow.runs.get(run.id).version == 1
+        assert len(uow.events.list_after(run.id)) == 1
+
+
+@pytest.mark.asyncio
+async def test_async_commit_waits_for_transaction_completion(database):
+    run, task, attempt = seed(database)
+    command = command_for(run, task, attempt)
+    receipt = await AtomicStateCommitter(database).commit_async(command)
+    assert receipt.new_versions["run"] == 1
+    assert read_counts(database, run, task, attempt)["receipts"] == 1

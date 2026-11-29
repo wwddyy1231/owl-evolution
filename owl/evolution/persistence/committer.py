@@ -1,0 +1,381 @@
+"""Atomic projection, event, checkpoint, and command receipt commits."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import datetime, timezone
+from typing import Literal, Optional
+
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
+
+from owl.evolution.domain.enums import (
+    ApprovalStatus,
+    AttemptStatus,
+    RunStatus,
+    TaskStatus,
+    ToolExecutionStatus,
+    WorkerStatus,
+)
+from owl.evolution.domain.models import (
+    Checkpoint,
+    ExecutionEvent,
+    UUIDString,
+)
+from owl.evolution.domain.transitions import (
+    transition_approval_status,
+    transition_attempt_status,
+    transition_run_status,
+    transition_task_status,
+    transition_tool_execution_status,
+    transition_worker_status,
+)
+
+from .connection import SQLiteConfig
+from .sqlite_repositories import OptimisticLockError
+from .unit_of_work import RepositoryUnitOfWork
+
+
+class CommandConflictError(RuntimeError):
+    pass
+
+
+class InjectedCommitFailure(RuntimeError):
+    pass
+
+
+class ProjectionUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    entity_type: Literal[
+        "run", "task", "attempt", "tool_execution", "worker", "approval"
+    ]
+    entity_id: UUIDString
+    target_status: str
+    expected_status: Optional[str] = None
+    expected_version: Optional[int] = Field(default=None, ge=0)
+    values: dict[str, JsonValue] = Field(default_factory=dict)
+    approval_resolved: bool = False
+    reconciliation_resolved: bool = False
+    recovery_authorized: bool = False
+    in_flight_tasks: int = Field(default=0, ge=0)
+
+
+class TransitionCommand(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    command_id: UUIDString
+    run_id: UUIDString
+    expected_version: int = Field(ge=0)
+    projection_updates: tuple[ProjectionUpdate, ...] = ()
+    event: ExecutionEvent
+    checkpoint: Optional[Checkpoint] = None
+
+    def payload_hash(self) -> str:
+        payload = self.model_dump(mode="json")
+        canonical = json.dumps(
+            payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+class CommitReceipt(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    command_id: UUIDString
+    payload_hash: str
+    already_applied: bool = False
+    new_versions: dict[str, int] = Field(default_factory=dict)
+    event_id: UUIDString
+    checkpoint_id: Optional[UUIDString] = None
+    committed_at: datetime
+
+
+class AtomicStateCommitter:
+    """The sole transaction boundary for durable state transitions."""
+
+    def __init__(
+        self, config: SQLiteConfig, *, fault_stage: Optional[str] = None
+    ) -> None:
+        self.config = config
+        self.fault_stage = fault_stage
+
+    def _fault(self, stage: str) -> None:
+        if self.fault_stage == stage:
+            raise InjectedCommitFailure(f"injected failure at {stage}")
+
+    @staticmethod
+    def _merge_projection_values(
+        data: dict[str, object],
+        values: dict[str, JsonValue],
+        *,
+        protected: frozenset[str],
+    ) -> None:
+        forbidden = protected.intersection(values)
+        if forbidden:
+            names = ", ".join(sorted(forbidden))
+            raise ValueError(f"projection values cannot replace protected fields: {names}")
+        data.update(values)
+
+    def commit(self, command: TransitionCommand) -> CommitReceipt:
+        payload_hash = command.payload_hash()
+
+        def operation(uow: RepositoryUnitOfWork) -> CommitReceipt:
+            existing = uow.connection.execute(
+                "SELECT payload_hash,receipt_json FROM command_receipts "
+                "WHERE command_id=?",
+                (command.command_id,),
+            ).fetchone()
+            if existing is not None:
+                if existing["payload_hash"] != payload_hash:
+                    raise CommandConflictError(
+                        "command_id already exists with a different payload"
+                    )
+                receipt = CommitReceipt.model_validate_json(existing["receipt_json"])
+                return receipt.model_copy(update={"already_applied": True})
+
+            if command.event.run_id != command.run_id:
+                raise ValueError("event and command must belong to the same run")
+            if command.checkpoint is not None and command.checkpoint.run_id != command.run_id:
+                raise ValueError("checkpoint and command must belong to the same run")
+
+            run = uow.runs.get(command.run_id)
+            if run is None:
+                raise KeyError(f"run {command.run_id} does not exist")
+            if run.version != command.expected_version:
+                raise OptimisticLockError(
+                    f"run expected version {command.expected_version}, found {run.version}"
+                )
+
+            new_versions: dict[str, int] = {}
+            run_update = None
+            for update in command.projection_updates:
+                if update.entity_type == "run":
+                    if update.entity_id != command.run_id:
+                        raise ValueError("run projection id differs from command run")
+                    if run_update is not None:
+                        raise ValueError("command contains multiple run updates")
+                    run_update = update
+                    continue
+                self._apply_non_run_update(uow, command.run_id, update, new_versions)
+
+            now = datetime.now(timezone.utc)
+            run_data = run.model_dump()
+            if run_update is not None:
+                target = RunStatus(run_update.target_status)
+                expected = (
+                    RunStatus(run_update.expected_status)
+                    if run_update.expected_status is not None
+                    else None
+                )
+                transition_run_status(
+                    run.status,
+                    target,
+                    expected_status=expected,
+                    current_version=run.version,
+                    expected_version=run_update.expected_version,
+                    approval_resolved=run_update.approval_resolved,
+                )
+                self._merge_projection_values(
+                    run_data,
+                    run_update.values,
+                    protected=frozenset({"id", "status", "version", "updated_at"}),
+                )
+                run_data["status"] = target
+            run_data["version"] = run.version + 1
+            run_data["updated_at"] = now
+            next_run = type(run).model_validate(run_data)
+            uow.runs.update(next_run, run.version)
+            new_versions["run"] = next_run.version
+            self._fault("after_projection")
+
+            stored_event = uow.events.append(command.event)
+            self._fault("after_event")
+            if command.checkpoint is not None:
+                uow.checkpoints.save(command.checkpoint)
+            self._fault("after_checkpoint")
+
+            receipt = CommitReceipt(
+                command_id=command.command_id,
+                payload_hash=payload_hash,
+                new_versions=new_versions,
+                event_id=stored_event.event_id,
+                checkpoint_id=(
+                    command.checkpoint.id if command.checkpoint is not None else None
+                ),
+                committed_at=now,
+            )
+            self._fault("before_receipt")
+            uow.connection.execute(
+                "INSERT INTO command_receipts"
+                "(command_id,run_id,payload_hash,receipt_json,committed_at) "
+                "VALUES (?,?,?,?,?)",
+                (
+                    command.command_id,
+                    command.run_id,
+                    payload_hash,
+                    receipt.model_dump_json(),
+                    now.isoformat(),
+                ),
+            )
+            return receipt
+
+        return RepositoryUnitOfWork.execute(self.config, operation)
+
+    async def commit_async(self, command: TransitionCommand) -> CommitReceipt:
+        """Await the full synchronous transaction in one worker thread."""
+
+        import asyncio
+
+        return await asyncio.to_thread(self.commit, command)
+
+    def _apply_non_run_update(
+        self,
+        uow: RepositoryUnitOfWork,
+        run_id: str,
+        update: ProjectionUpdate,
+        versions: dict[str, int],
+    ) -> None:
+        now = datetime.now(timezone.utc)
+        if update.entity_type == "task":
+            current = uow.tasks.get(run_id, update.entity_id)
+            if current is None:
+                raise KeyError(f"task {update.entity_id} does not exist")
+            target = TaskStatus(update.target_status)
+            transition_task_status(
+                current.status,
+                target,
+                expected_status=(
+                    TaskStatus(update.expected_status)
+                    if update.expected_status
+                    else None
+                ),
+                current_version=current.version,
+                expected_version=update.expected_version,
+                approval_resolved=update.approval_resolved,
+                reconciliation_resolved=update.reconciliation_resolved,
+                recovery_authorized=update.recovery_authorized,
+            )
+            data = current.model_dump()
+            self._merge_projection_values(
+                data,
+                update.values,
+                protected=frozenset(
+                    {"id", "run_id", "status", "version", "updated_at"}
+                ),
+            )
+            data.update(status=target, version=current.version + 1, updated_at=now)
+            changed = type(current).model_validate(data)
+            uow.tasks.update(changed, current.version)
+            versions[f"task:{current.id}"] = changed.version
+        elif update.entity_type == "attempt":
+            current = uow.attempts.get(update.entity_id)
+            if current is None or current.run_id != run_id:
+                raise KeyError(f"attempt {update.entity_id} does not exist")
+            target = AttemptStatus(update.target_status)
+            transition_attempt_status(
+                current.status,
+                target,
+                expected_status=(
+                    AttemptStatus(update.expected_status)
+                    if update.expected_status
+                    else None
+                ),
+                reconciliation_resolved=update.reconciliation_resolved,
+            )
+            data = current.model_dump()
+            self._merge_projection_values(
+                data,
+                update.values,
+                protected=frozenset({"id", "run_id", "task_id", "status"}),
+            )
+            data["status"] = target
+            changed = type(current).model_validate(data)
+            uow.attempts.update(changed, current.status.value)
+        elif update.entity_type == "tool_execution":
+            current = uow.tools.get(update.entity_id)
+            if current is None or current.run_id != run_id:
+                raise KeyError(f"tool execution {update.entity_id} does not exist")
+            target = ToolExecutionStatus(update.target_status)
+            transition_tool_execution_status(
+                current.status,
+                target,
+                expected_status=(
+                    ToolExecutionStatus(update.expected_status)
+                    if update.expected_status
+                    else None
+                ),
+                reconciliation_resolved=update.reconciliation_resolved,
+            )
+            data = current.model_dump()
+            self._merge_projection_values(
+                data,
+                update.values,
+                protected=frozenset(
+                    {"id", "run_id", "task_id", "attempt_id", "status", "updated_at"}
+                ),
+            )
+            data.update(status=target, updated_at=now)
+            changed = type(current).model_validate(data)
+            uow.tools.update(changed, current.status.value)
+        elif update.entity_type == "worker":
+            current = uow.workers.get_run_worker(update.entity_id)
+            if current is None or current.run_id != run_id:
+                raise KeyError(f"worker {update.entity_id} does not exist")
+            target = WorkerStatus(update.target_status)
+            transition_worker_status(
+                current.status,
+                target,
+                expected_status=(
+                    WorkerStatus(update.expected_status)
+                    if update.expected_status
+                    else None
+                ),
+                current_version=current.version,
+                expected_version=update.expected_version,
+                in_flight_tasks=update.in_flight_tasks,
+            )
+            data = current.model_dump()
+            self._merge_projection_values(
+                data,
+                update.values,
+                protected=frozenset(
+                    {
+                        "id",
+                        "run_id",
+                        "worker_spec_id",
+                        "worker_spec_version",
+                        "status",
+                        "version",
+                        "updated_at",
+                    }
+                ),
+            )
+            data.update(status=target, version=current.version + 1, updated_at=now)
+            changed = type(current).model_validate(data)
+            uow.workers.update_run_worker(changed, current.version)
+            versions[f"worker:{current.id}"] = changed.version
+        elif update.entity_type == "approval":
+            current = uow.approvals.get(update.entity_id)
+            if current is None or current.run_id != run_id:
+                raise KeyError(f"approval {update.entity_id} does not exist")
+            target = ApprovalStatus(update.target_status)
+            transition_approval_status(
+                current.status,
+                target,
+                expected_status=(
+                    ApprovalStatus(update.expected_status)
+                    if update.expected_status
+                    else None
+                ),
+            )
+            data = current.model_dump()
+            self._merge_projection_values(
+                data,
+                update.values,
+                protected=frozenset(
+                    {"id", "run_id", "task_id", "tool_execution_id", "status", "updated_at"}
+                ),
+            )
+            data.update(status=target, updated_at=now)
+            changed = type(current).model_validate(data)
+            uow.approvals.resolve(changed, current.status.value)
+        else:
+            raise ValueError(f"unsupported projection type {update.entity_type}")
