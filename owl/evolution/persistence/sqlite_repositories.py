@@ -7,6 +7,12 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import Any, Optional, TypeVar
 
+from owl.evolution.adaptive.models import (
+    AdaptiveWorkforcePlan,
+    PlanningPolicyVersion,
+    ReplanningEvent,
+    TaskRequirements,
+)
 from owl.evolution.domain.enums import RunStatus, TaskStatus
 from owl.evolution.domain.models import (
     Approval,
@@ -219,6 +225,14 @@ class SQLiteTaskRepository:
             (run_id, TaskStatus.READY.value),
         ).fetchall()
         return [_model(DurableTask, row, json_fields=self._JSON) for row in rows]
+
+    def list_dependencies(self, run_id: str) -> list[TaskDependency]:
+        rows = self.connection.execute(
+            "SELECT * FROM task_dependencies WHERE run_id=? "
+            "ORDER BY task_id,depends_on_task_id",
+            (run_id,),
+        ).fetchall()
+        return [_model(TaskDependency, row) for row in rows]
 
     def list_all(self) -> list[DurableTask]:
         rows = self.connection.execute(
@@ -723,6 +737,183 @@ class SQLiteRegistryRepository:
         ).fetchall()
         return [
             _model(RegistryEvent, row, json_fields=self._EVENT_JSON)
+            for row in rows
+        ]
+
+    def max_event_id(self) -> int:
+        return self.connection.execute(
+            "SELECT COALESCE(MAX(id),0) FROM worker_registry_events"
+        ).fetchone()[0]
+
+
+class SQLiteAdaptiveRepository:
+    def __init__(self, connection: sqlite3.Connection):
+        self.connection = connection
+
+    def save_policy(self, policy: PlanningPolicyVersion) -> PlanningPolicyVersion:
+        existing = self.get_policy(policy.policy_id, policy.version)
+        if existing is not None:
+            if existing.model_dump(exclude={"created_at"}) != policy.model_dump(
+                exclude={"created_at"}
+            ):
+                raise ImmutableRecordConflictError(
+                    "planning policy version already has another payload"
+                )
+            return existing
+        self.connection.execute(
+            "INSERT INTO planning_policy_versions "
+            "(policy_id,version,algorithm,parameters_json,policy_hash,created_at) "
+            "VALUES (?,?,?,?,?,?)",
+            (
+                policy.policy_id, policy.version, policy.algorithm,
+                _json_dump(policy.parameters), policy.policy_hash,
+                policy.created_at.isoformat(),
+            ),
+        )
+        return policy
+
+    def get_policy(
+        self, policy_id: str, version: int
+    ) -> Optional[PlanningPolicyVersion]:
+        row = self.connection.execute(
+            "SELECT * FROM planning_policy_versions WHERE policy_id=? AND version=?",
+            (policy_id, version),
+        ).fetchone()
+        if row is None:
+            return None
+        return PlanningPolicyVersion(
+            policy_id=row["policy_id"], version=row["version"],
+            algorithm=row["algorithm"],
+            parameters=json.loads(row["parameters_json"]),
+            policy_hash=row["policy_hash"], created_at=row["created_at"],
+        )
+
+    def next_requirement_version(self, run_id: str, task_id: str) -> int:
+        return self.connection.execute(
+            "SELECT COALESCE(MAX(version),0)+1 FROM task_requirements_versions "
+            "WHERE run_id=? AND task_id=?", (run_id, task_id)
+        ).fetchone()[0]
+
+    def save_requirements(self, value: TaskRequirements) -> TaskRequirements:
+        row = self.connection.execute(
+            "SELECT payload_json FROM task_requirements_versions "
+            "WHERE run_id=? AND task_id=? AND input_hash=?",
+            (value.run_id, value.task_id, value.input_hash),
+        ).fetchone()
+        if row is not None:
+            return TaskRequirements.model_validate_json(row["payload_json"])
+        self.connection.execute(
+            "INSERT INTO task_requirements_versions "
+            "(id,run_id,task_id,version,task_version,input_hash,payload_json,created_at) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (value.id, value.run_id, value.task_id, value.version,
+             value.task_version, value.input_hash, value.model_dump_json(),
+             value.created_at.isoformat()),
+        )
+        return value
+
+    def get_requirements(self, value_id: str) -> Optional[TaskRequirements]:
+        row = self.connection.execute(
+            "SELECT payload_json FROM task_requirements_versions WHERE id=?",
+            (value_id,),
+        ).fetchone()
+        return None if row is None else TaskRequirements.model_validate_json(
+            row["payload_json"]
+        )
+
+    def list_requirements(self, run_id: str, task_id: str) -> list[TaskRequirements]:
+        rows = self.connection.execute(
+            "SELECT payload_json FROM task_requirements_versions "
+            "WHERE run_id=? AND task_id=? ORDER BY version", (run_id, task_id)
+        ).fetchall()
+        return [TaskRequirements.model_validate_json(row["payload_json"]) for row in rows]
+
+    def next_plan_version(self, run_id: str, task_id: str) -> int:
+        return self.connection.execute(
+            "SELECT COALESCE(MAX(plan_version),0)+1 FROM adaptive_workforce_plans "
+            "WHERE run_id=? AND task_id=?", (run_id, task_id)
+        ).fetchone()[0]
+
+    def save_plan(self, plan: AdaptiveWorkforcePlan) -> AdaptiveWorkforcePlan:
+        row = self.connection.execute(
+            "SELECT payload_json FROM adaptive_workforce_plans "
+            "WHERE run_id=? AND task_id=? AND input_hash=?",
+            (plan.run_id, plan.task_id, plan.input_hash),
+        ).fetchone()
+        if row is not None:
+            return AdaptiveWorkforcePlan.model_validate_json(row["payload_json"])
+        self.connection.execute(
+            "INSERT INTO adaptive_workforce_plans "
+            "(id,run_id,task_id,plan_version,requirement_id,planning_policy_id,"
+            "planning_policy_version,previous_plan_id,trigger_reason,status,input_hash,"
+            "registry_watermark,payload_json,created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (plan.id, plan.run_id, plan.task_id, plan.plan_version,
+             plan.requirement_id, plan.planning_policy_id,
+             plan.planning_policy_version, plan.previous_plan_id,
+             plan.trigger_reason, plan.status.value, plan.input_hash,
+             plan.registry_watermark, plan.model_dump_json(),
+             plan.created_at.isoformat()),
+        )
+        return plan
+
+    def get_plan(self, plan_id: str) -> Optional[AdaptiveWorkforcePlan]:
+        row = self.connection.execute(
+            "SELECT payload_json FROM adaptive_workforce_plans WHERE id=?", (plan_id,)
+        ).fetchone()
+        return None if row is None else AdaptiveWorkforcePlan.model_validate_json(
+            row["payload_json"]
+        )
+
+    def latest_plan(self, run_id: str, task_id: str) -> Optional[AdaptiveWorkforcePlan]:
+        row = self.connection.execute(
+            "SELECT payload_json FROM adaptive_workforce_plans "
+            "WHERE run_id=? AND task_id=? ORDER BY plan_version DESC LIMIT 1",
+            (run_id, task_id),
+        ).fetchone()
+        return None if row is None else AdaptiveWorkforcePlan.model_validate_json(
+            row["payload_json"]
+        )
+
+    def list_plans(self, run_id: str, task_id: str) -> list[AdaptiveWorkforcePlan]:
+        rows = self.connection.execute(
+            "SELECT payload_json FROM adaptive_workforce_plans "
+            "WHERE run_id=? AND task_id=? ORDER BY plan_version", (run_id, task_id)
+        ).fetchall()
+        return [AdaptiveWorkforcePlan.model_validate_json(row["payload_json"]) for row in rows]
+
+    def save_replanning_event(self, event: ReplanningEvent) -> ReplanningEvent:
+        self.connection.execute(
+            "INSERT INTO adaptive_replanning_events "
+            "(id,run_id,task_id,previous_plan_id,new_plan_id,trigger_reason,"
+            "affected_task_ids_json,diff_json,created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (event.id, event.run_id, event.task_id, event.previous_plan_id,
+             event.new_plan_id, event.trigger_reason,
+             _json_dump(event.affected_task_ids), _json_dump(event.diff),
+             event.created_at.isoformat()),
+        )
+        return event
+
+    def list_replanning_events(
+        self, run_id: str, task_id: str
+    ) -> list[ReplanningEvent]:
+        rows = self.connection.execute(
+            "SELECT * FROM adaptive_replanning_events "
+            "WHERE run_id=? AND task_id=? ORDER BY created_at,id",
+            (run_id, task_id),
+        ).fetchall()
+        return [
+            ReplanningEvent(
+                id=row["id"],
+                run_id=row["run_id"],
+                task_id=row["task_id"],
+                previous_plan_id=row["previous_plan_id"],
+                new_plan_id=row["new_plan_id"],
+                trigger_reason=row["trigger_reason"],
+                affected_task_ids=tuple(json.loads(row["affected_task_ids_json"])),
+                diff=json.loads(row["diff_json"]),
+                created_at=row["created_at"],
+            )
             for row in rows
         ]
 

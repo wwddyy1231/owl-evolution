@@ -133,7 +133,7 @@ def test_v2_database_upgrade_backfills_latest_worker_version(tmp_path: Path):
     connection.commit()
     connection.close()
 
-    assert migrate(config) == 3
+    assert migrate(config) == 4
     upgraded = open_connection(config)
     try:
         row = upgraded.execute(

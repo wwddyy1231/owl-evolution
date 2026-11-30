@@ -364,6 +364,63 @@ class AtomicStateCommitter:
 
         return RepositoryUnitOfWork.execute(self.config, commit_operation)
 
+    def commit_adaptive_command(
+        self,
+        *,
+        command_id: str,
+        operation_type: str,
+        payload: dict[str, JsonValue],
+        operation: Callable[[RepositoryUnitOfWork], dict[str, JsonValue]],
+    ) -> dict[str, JsonValue]:
+        """Atomically persist one idempotent planning or replanning result."""
+
+        UUID(command_id)
+        canonical = json.dumps(
+            {"operation_type": operation_type, "payload": payload},
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        payload_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+        def commit_operation(uow: RepositoryUnitOfWork) -> dict[str, JsonValue]:
+            existing = uow.connection.execute(
+                "SELECT operation_type,payload_hash,result_json "
+                "FROM adaptive_command_receipts WHERE command_id=?",
+                (command_id,),
+            ).fetchone()
+            if existing is not None:
+                if (
+                    existing["operation_type"] != operation_type
+                    or existing["payload_hash"] != payload_hash
+                ):
+                    raise CommandConflictError(
+                        "adaptive command_id already has another payload"
+                    )
+                result = json.loads(existing["result_json"])
+                result["already_applied"] = True
+                return result
+            result = operation(uow)
+            self._fault("after_adaptive_operation")
+            result_json = json.dumps(
+                result, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+            )
+            uow.connection.execute(
+                "INSERT INTO adaptive_command_receipts "
+                "(command_id,operation_type,payload_hash,result_json,committed_at) "
+                "VALUES (?,?,?,?,?)",
+                (
+                    command_id,
+                    operation_type,
+                    payload_hash,
+                    result_json,
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+            return result
+
+        return RepositoryUnitOfWork.execute(self.config, commit_operation)
+
     async def commit_async(self, command: TransitionCommand) -> CommitReceipt:
         """Await the full synchronous transaction in one worker thread."""
 

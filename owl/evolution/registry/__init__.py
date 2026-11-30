@@ -8,7 +8,6 @@ from .exceptions import (
     WorkerUnavailableError,
 )
 from .queries import DrainProgress
-from .service import WorkerRegistry
 from .versioning import diff_specs, normalize_capability_tag
 
 __all__ = [
@@ -24,3 +23,11 @@ __all__ = [
     "diff_specs",
     "normalize_capability_tag",
 ]
+
+
+def __getattr__(name: str):
+    if name == "WorkerRegistry":
+        from .service import WorkerRegistry
+
+        return WorkerRegistry
+    raise AttributeError(name)

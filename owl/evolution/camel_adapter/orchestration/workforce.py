@@ -39,7 +39,8 @@ from owl.evolution.domain.enums import (
     RunStatus,
     TaskStatus,
 )
-from owl.evolution.domain.models import Approval, TaskAttempt
+from owl.evolution.adaptive import AdaptiveWorkforceService, PlanStatus
+from owl.evolution.domain.models import Approval, DurableTask, TaskAttempt
 from owl.evolution.persistence import (
     OptimisticLockError,
     ProjectionUpdate,
@@ -59,6 +60,12 @@ from .worker import DurableSingleAgentWorker
 
 
 class DurableWorkforceError(RuntimeError):
+    pass
+
+
+class StaleAdaptivePlanError(DurableWorkforceError):
+    """An advisory T8 plan failed mandatory pre-dispatch revalidation."""
+
     pass
 
 
@@ -720,6 +727,7 @@ class DurableWorkforce(Workforce):
             raise TaskAlreadyDispatched(
                 f"task {task.id} is {durable_task.status.value}; recovery is required"
             )
+        self._validate_adaptive_plan(durable_task)
 
         context = self.context_builder.build(
             task,
@@ -769,6 +777,28 @@ class DurableWorkforce(Workforce):
                     f"CAMEL failed to dispatch task {task.id} to {assignee_id}"
                 ) from failure
         self.flush_callback_facts()
+
+    def _validate_adaptive_plan(self, task: DurableTask) -> None:
+        plan_id = task.additional_info_json.get("_owl_adaptive_plan_id")
+        if plan_id is None:
+            return
+        if not isinstance(plan_id, str) or not plan_id:
+            raise StaleAdaptivePlanError(
+                "_owl_adaptive_plan_id must be a non-empty string"
+            )
+
+        service = AdaptiveWorkforceService(self.config)
+        plan = service.get_plan(plan_id)
+        if plan.run_id != self.run_id or plan.task_id != task.id:
+            raise StaleAdaptivePlanError(
+                f"adaptive plan {plan_id} does not belong to task {task.id}"
+            )
+        validation = service.validate_for_execution(plan_id)
+        if plan.status is not PlanStatus.FEASIBLE or not validation.valid:
+            details = "; ".join(validation.stale_reasons) or plan.status.value
+            raise StaleAdaptivePlanError(
+                f"adaptive plan {plan_id} is not dispatchable: {details}"
+            )
 
     def _reserve_attempt_capacity(
         self, runtime_worker_id: str, attempt: TaskAttempt
