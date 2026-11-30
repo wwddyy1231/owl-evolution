@@ -19,7 +19,10 @@ from pydantic import (
 from .enums import (
     ApprovalStatus,
     AttemptStatus,
+    CapacityReservationStatus,
     CheckpointKind,
+    DrainStatus,
+    RegistryWorkerStatus,
     RunStatus,
     TaskStatus,
     ToolExecutionStatus,
@@ -346,6 +349,128 @@ class RunWorker(DomainModel):
             self.removed_at,
         )
         return self
+
+
+class RegistryWorker(DomainModel):
+    """Stable worker identity and global lifecycle state."""
+
+    worker_id: UUIDString
+    current_spec_version: int = Field(gt=0)
+    status: RegistryWorkerStatus = RegistryWorkerStatus.ACTIVE
+    config_source: NonEmptyString
+    metadata_json: dict[str, JsonValue] = Field(default_factory=dict)
+    version: int = Field(default=0, ge=0)
+    capacity_version: int = Field(default=0, ge=0)
+    created_at: UtcDateTime = Field(default_factory=utc_now)
+    updated_at: UtcDateTime = Field(default_factory=utc_now)
+    draining_since: Optional[UtcDateTime] = None
+    retired_at: Optional[UtcDateTime] = None
+
+    @model_validator(mode="after")
+    def validate_registry_worker(self) -> RegistryWorker:
+        _validate_lifecycle_times(
+            self.created_at,
+            self.updated_at,
+            self.draining_since,
+            self.retired_at,
+        )
+        if self.status is RegistryWorkerStatus.DRAINING:
+            if self.draining_since is None:
+                raise ValueError("draining worker requires draining_since")
+        if self.status is RegistryWorkerStatus.RETIRED:
+            if self.retired_at is None:
+                raise ValueError("retired worker requires retired_at")
+        return self
+
+
+class CapabilityTag(DomainModel):
+    tag: NonEmptyString
+    category: NonEmptyString
+    description: NonEmptyString
+    created_at: UtcDateTime = Field(default_factory=utc_now)
+
+
+class CapacityReservation(DomainModel):
+    id: UUIDString = Field(default_factory=new_uuid)
+    worker_id: UUIDString
+    run_worker_id: Optional[UUIDString] = None
+    attempt_id: Optional[UUIDString] = None
+    status: CapacityReservationStatus = CapacityReservationStatus.RESERVED
+    created_at: UtcDateTime = Field(default_factory=utc_now)
+    released_at: Optional[UtcDateTime] = None
+
+    @model_validator(mode="after")
+    def validate_reservation(self) -> CapacityReservation:
+        if self.released_at is not None and self.released_at < self.created_at:
+            raise ValueError("released_at must not precede created_at")
+        if (
+            self.status is CapacityReservationStatus.RELEASED
+            and self.released_at is None
+        ):
+            raise ValueError("released reservation requires released_at")
+        return self
+
+
+class WorkerCapacity(DomainModel):
+    worker_id: UUIDString
+    max_concurrency: int = Field(gt=0)
+    current_active_attempts: int = Field(ge=0)
+    reserved_capacity: int = Field(ge=0)
+    available_capacity: int = Field(ge=0)
+    capacity_version: int = Field(ge=0)
+
+    @model_validator(mode="after")
+    def validate_capacity(self) -> WorkerCapacity:
+        expected = max(
+            0,
+            self.max_concurrency
+            - self.current_active_attempts
+            - self.reserved_capacity,
+        )
+        if self.available_capacity != expected:
+            raise ValueError("available_capacity is inconsistent")
+        return self
+
+
+class WorkerDrain(DomainModel):
+    id: UUIDString = Field(default_factory=new_uuid)
+    worker_id: UUIDString
+    command_id: UUIDString
+    target_status: RegistryWorkerStatus
+    status: DrainStatus = DrainStatus.DRAINING
+    reason: NonEmptyString
+    version: int = Field(default=0, ge=0)
+    created_at: UtcDateTime = Field(default_factory=utc_now)
+    updated_at: UtcDateTime = Field(default_factory=utc_now)
+    deadline_at: Optional[UtcDateTime] = None
+    completed_at: Optional[UtcDateTime] = None
+
+    @model_validator(mode="after")
+    def validate_drain(self) -> WorkerDrain:
+        if self.target_status not in {
+            RegistryWorkerStatus.INACTIVE,
+            RegistryWorkerStatus.RETIRED,
+        }:
+            raise ValueError("drain target must be INACTIVE or RETIRED")
+        _validate_lifecycle_times(
+            self.created_at,
+            self.updated_at,
+            None,
+            self.completed_at,
+        )
+        if self.deadline_at is not None and self.deadline_at < self.created_at:
+            raise ValueError("deadline_at must not precede created_at")
+        return self
+
+
+class RegistryEvent(DomainModel):
+    id: Optional[int] = Field(default=None, gt=0)
+    event_id: UUIDString = Field(default_factory=new_uuid)
+    worker_id: UUIDString
+    event_type: NonEmptyString
+    command_id: UUIDString
+    payload_json: dict[str, JsonValue] = Field(default_factory=dict)
+    created_at: UtcDateTime = Field(default_factory=utc_now)
 
 
 class WorkerMetrics(DomainModel):

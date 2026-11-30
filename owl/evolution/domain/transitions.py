@@ -10,6 +10,7 @@ from typing import Optional, TypeVar
 from .enums import (
     ApprovalStatus,
     AttemptStatus,
+    RegistryWorkerStatus,
     RunStatus,
     TaskStatus,
     ToolExecutionStatus,
@@ -236,6 +237,29 @@ WORKER_TRANSITIONS: Mapping[WorkerStatus, frozenset[WorkerStatus]] = {
     ),
     WorkerStatus.FAILED: frozenset({WorkerStatus.REMOVED}),
     WorkerStatus.REMOVED: frozenset(),
+}
+
+REGISTRY_WORKER_TRANSITIONS: Mapping[
+    RegistryWorkerStatus, frozenset[RegistryWorkerStatus]
+] = {
+    RegistryWorkerStatus.ACTIVE: frozenset(
+        {
+            RegistryWorkerStatus.INACTIVE,
+            RegistryWorkerStatus.DRAINING,
+            RegistryWorkerStatus.RETIRED,
+        }
+    ),
+    RegistryWorkerStatus.INACTIVE: frozenset(
+        {
+            RegistryWorkerStatus.ACTIVE,
+            RegistryWorkerStatus.DRAINING,
+            RegistryWorkerStatus.RETIRED,
+        }
+    ),
+    RegistryWorkerStatus.DRAINING: frozenset(
+        {RegistryWorkerStatus.INACTIVE, RegistryWorkerStatus.RETIRED}
+    ),
+    RegistryWorkerStatus.RETIRED: frozenset(),
 }
 
 RUN_TERMINAL = frozenset(
@@ -472,6 +496,33 @@ def transition_worker_status(
         target=target,
         transitions=WORKER_TRANSITIONS,
         terminal=WORKER_TERMINAL,
+        expected_status=expected_status,
+        current_version=current_version,
+        expected_version=expected_version,
+    )
+
+
+def transition_registry_worker_status(
+    current: RegistryWorkerStatus,
+    target: RegistryWorkerStatus,
+    *,
+    expected_status: Optional[RegistryWorkerStatus] = None,
+    current_version: Optional[int] = None,
+    expected_version: Optional[int] = None,
+    active_attempts: int = 0,
+) -> RegistryWorkerStatus:
+    if active_attempts < 0:
+        raise TransitionGuardError("active_attempts must not be negative")
+    if target is RegistryWorkerStatus.RETIRED and active_attempts != 0:
+        raise TransitionGuardError(
+            "worker cannot retire with active or unknown attempts"
+        )
+    return _transition(
+        entity="registry worker",
+        current=current,
+        target=target,
+        transitions=REGISTRY_WORKER_TRANSITIONS,
+        terminal=frozenset({RegistryWorkerStatus.RETIRED}),
         expected_status=expected_status,
         current_version=current_version,
         expected_version=expected_version,

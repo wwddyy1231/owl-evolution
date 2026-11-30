@@ -38,7 +38,6 @@ from owl.evolution.domain.enums import (
     CheckpointKind,
     RunStatus,
     TaskStatus,
-    WorkerStatus,
 )
 from owl.evolution.domain.models import Approval, TaskAttempt
 from owl.evolution.persistence import (
@@ -47,6 +46,7 @@ from owl.evolution.persistence import (
     RepositoryUnitOfWork,
     SQLiteConfig,
 )
+from owl.evolution.registry import WorkerRegistry
 
 from ..callback import PersistenceCallback
 from ..facts import FactBuffer
@@ -252,21 +252,12 @@ class DurableWorkforce(Workforce):
     def _is_registered_worker(self, runtime_worker_id: str) -> bool:
         registered = RepositoryUnitOfWork.execute(
             self.config,
-            lambda uow: uow.connection.execute(
-                "SELECT COUNT(*) FROM run_workers rw "
-                "JOIN worker_specs ws ON ws.id=rw.worker_spec_id "
-                "AND ws.version=rw.worker_spec_version "
-                "WHERE rw.run_id=? AND rw.runtime_worker_id=? "
-                "AND rw.status=? AND ws.enabled=1",
-                (
-                    self.run_id,
-                    runtime_worker_id,
-                    WorkerStatus.ACTIVE.value,
-                ),
-            ).fetchone()[0],
+            lambda uow: uow.registry.active_run_worker(
+                self.run_id, runtime_worker_id
+            ),
             write=False,
         )
-        return registered == 1
+        return registered is not None
 
     def add_single_agent_worker(
         self,
@@ -740,12 +731,17 @@ class DurableWorkforce(Workforce):
             assignee_id,
             context,
         )
-        self._commit_before_dispatch(
-            durable_task.id,
-            attempt,
-            assignee_id,
-            context,
-        )
+        reservation_id = self._reserve_attempt_capacity(assignee_id, attempt)
+        try:
+            self._commit_before_dispatch(
+                durable_task.id,
+                attempt,
+                assignee_id,
+                context,
+            )
+        except Exception:
+            self._release_uncommitted_capacity(reservation_id)
+            raise
         self.fault_controller.check(DurabilityFaultStage.AFTER_CP2)
         lock = getattr(self, "_dispatch_lock", None)
         if lock is None:
@@ -773,6 +769,58 @@ class DurableWorkforce(Workforce):
                     f"CAMEL failed to dispatch task {task.id} to {assignee_id}"
                 ) from failure
         self.flush_callback_facts()
+
+    def _reserve_attempt_capacity(
+        self, runtime_worker_id: str, attempt: TaskAttempt
+    ) -> str:
+        run_worker = RepositoryUnitOfWork.execute(
+            self.config,
+            lambda uow: uow.registry.active_run_worker(
+                self.run_id, runtime_worker_id
+            ),
+            write=False,
+        )
+        if run_worker is None:
+            raise UnsupportedDurableWorker(
+                f"worker {runtime_worker_id!r} is not active in the registry"
+            )
+        registry = WorkerRegistry(self.config)
+        command_id = str(
+            uuid5(UUID(attempt.id), "worker-capacity-reserve:v1")
+        )
+        registry.reserve_capacity(
+            run_worker.worker_spec_id,
+            reservation_id=attempt.id,
+            command_id=command_id,
+            run_worker_id=run_worker.id,
+            attempt_id=attempt.id,
+        )
+        return attempt.id
+
+    def _release_uncommitted_capacity(self, reservation_id: str) -> None:
+        registry = WorkerRegistry(self.config)
+        reservation = RepositoryUnitOfWork.execute(
+            self.config,
+            lambda uow: uow.registry.get_reservation(reservation_id),
+            write=False,
+        )
+        if reservation is None:
+            return
+        attempt = RepositoryUnitOfWork.execute(
+            self.config,
+            lambda uow: uow.attempts.get(reservation.attempt_id)
+            if reservation.attempt_id is not None
+            else None,
+            write=False,
+        )
+        if attempt is not None:
+            return
+        registry.release_capacity(
+            reservation.id,
+            command_id=str(
+                uuid5(UUID(reservation.id), "worker-capacity-release:v1")
+            ),
+        )
 
     def _record_dispatch_unknown(
         self,

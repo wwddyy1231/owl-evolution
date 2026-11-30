@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 from datetime import datetime, timezone
 from typing import Any, Optional
-from uuid import uuid4
+from uuid import UUID, uuid4, uuid5
 
 from camel.societies.workforce import SingleAgentWorker
 from camel.tasks import Task
@@ -22,6 +22,7 @@ from owl.evolution.persistence import (
     RepositoryUnitOfWork,
     SQLiteConfig,
 )
+from owl.evolution.registry import WorkerRegistry
 from owl.evolution.tools import (
     ToolExecutionContext,
     tool_execution_scope,
@@ -274,6 +275,23 @@ class DurableSingleAgentWorker(SingleAgentWorker):
                     target_status=status.value,
                     values=task_values,
                 ),
+            ),
+        )
+        self._release_capacity(attempt_id)
+
+    def _release_capacity(self, attempt_id: str) -> None:
+        reservation = RepositoryUnitOfWork.execute(
+            self.config,
+            lambda uow: uow.registry.get_reservation(attempt_id),
+            write=False,
+        )
+        if reservation is None:
+            return
+        registry = WorkerRegistry(self.config)
+        registry.release_capacity(
+            reservation.id,
+            command_id=str(
+                uuid5(UUID(reservation.id), "worker-capacity-release:v1")
             ),
         )
 

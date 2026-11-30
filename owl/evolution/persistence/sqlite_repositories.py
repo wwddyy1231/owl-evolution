@@ -11,10 +11,14 @@ from owl.evolution.domain.enums import RunStatus, TaskStatus
 from owl.evolution.domain.models import (
     Approval,
     Artifact,
+    CapabilityTag,
+    CapacityReservation,
     Checkpoint,
     DomainModel,
     DurableTask,
     ExecutionEvent,
+    RegistryEvent,
+    RegistryWorker,
     Run,
     RunWorker,
     ScoringPolicyVersion,
@@ -23,6 +27,7 @@ from owl.evolution.domain.models import (
     ToolExecution,
     WorkerMetrics,
     WorkerMetricsSnapshot,
+    WorkerDrain,
     WorkerSpec,
 )
 
@@ -393,8 +398,29 @@ class SQLiteWorkerRepository:
             data[f"{field}_json"] = _json_dump(data.pop(field))
         return data
 
-    def register(self, spec: WorkerSpec) -> None:
+    def register(
+        self,
+        spec: WorkerSpec,
+        *,
+        config_source: str = "legacy",
+        metadata_json: dict[str, Any] | None = None,
+    ) -> None:
         _insert(self.connection, "worker_specs", self._spec_values(spec))
+        self.connection.execute(
+            "INSERT OR IGNORE INTO registry_workers "
+            "(worker_id,current_spec_version,status,config_source,metadata_json,"
+            "version,capacity_version,created_at,updated_at) "
+            "VALUES (?,?,?,?,?,0,0,?,?)",
+            (
+                spec.id,
+                spec.version,
+                "ACTIVE",
+                config_source,
+                _json_dump(metadata_json or {}),
+                spec.created_at.isoformat(),
+                spec.updated_at.isoformat(),
+            ),
+        )
 
     def get_spec(self, spec_id: str, version: int) -> Optional[WorkerSpec]:
         row = self.connection.execute(
@@ -406,6 +432,20 @@ class SQLiteWorkerRepository:
             json_fields=self._SPEC_JSON,
             renames=self._SPEC_RENAMES,
         )
+
+    def list_specs(self, spec_id: str) -> list[WorkerSpec]:
+        rows = self.connection.execute(
+            "SELECT * FROM worker_specs WHERE id=? ORDER BY version", (spec_id,)
+        ).fetchall()
+        return [
+            _model(
+                WorkerSpec,
+                row,
+                json_fields=self._SPEC_JSON,
+                renames=self._SPEC_RENAMES,
+            )
+            for row in rows
+        ]
 
     def add_to_run(self, worker: RunWorker) -> None:
         _insert(self.connection, "run_workers", _values(worker))
@@ -457,6 +497,234 @@ class SQLiteWorkerRepository:
             (spec_id, version, task_type),
         ).fetchone()
         return None if row is None else _model(WorkerMetrics, row)
+
+
+class SQLiteRegistryRepository:
+    _WORKER_JSON = {"metadata_json"}
+    _EVENT_JSON = {"payload_json"}
+
+    def __init__(self, connection: sqlite3.Connection):
+        self.connection = connection
+
+    def get_worker(self, worker_id: str) -> Optional[RegistryWorker]:
+        row = self.connection.execute(
+            "SELECT * FROM registry_workers WHERE worker_id=?", (worker_id,)
+        ).fetchone()
+        return None if row is None else _model(
+            RegistryWorker, row, json_fields=self._WORKER_JSON
+        )
+
+    def active_run_worker(
+        self, run_id: str, runtime_worker_id: str
+    ) -> Optional[RunWorker]:
+        row = self.connection.execute(
+            "SELECT rw.* FROM run_workers rw "
+            "JOIN worker_specs ws ON ws.id=rw.worker_spec_id "
+            "AND ws.version=rw.worker_spec_version "
+            "JOIN registry_workers reg ON reg.worker_id=rw.worker_spec_id "
+            "WHERE rw.run_id=? AND rw.runtime_worker_id=? "
+            "AND rw.status='ACTIVE' AND ws.enabled=1 AND reg.status='ACTIVE'",
+            (run_id, runtime_worker_id),
+        ).fetchone()
+        return None if row is None else _model(RunWorker, row)
+
+    def list_workers(self, status: str | None = None) -> list[RegistryWorker]:
+        if status is None:
+            rows = self.connection.execute(
+                "SELECT * FROM registry_workers ORDER BY created_at,worker_id"
+            ).fetchall()
+        else:
+            rows = self.connection.execute(
+                "SELECT * FROM registry_workers WHERE status=? "
+                "ORDER BY created_at,worker_id",
+                (status,),
+            ).fetchall()
+        return [
+            _model(RegistryWorker, row, json_fields=self._WORKER_JSON)
+            for row in rows
+        ]
+
+    def update_worker(
+        self, worker: RegistryWorker, expected_version: int
+    ) -> None:
+        data = _values(worker, self._WORKER_JSON)
+        data.pop("worker_id")
+        _replace_with_cas(
+            self.connection,
+            "registry_workers",
+            data,
+            "worker_id=? AND version=?",
+            (worker.worker_id, expected_version),
+        )
+
+    def advance_capacity_version(
+        self, worker_id: str, expected_version: int
+    ) -> int:
+        cursor = self.connection.execute(
+            "UPDATE registry_workers SET capacity_version=capacity_version+1 "
+            "WHERE worker_id=? AND capacity_version=?",
+            (worker_id, expected_version),
+        )
+        if cursor.rowcount != 1:
+            raise OptimisticLockError(
+                f"concurrent capacity update for worker {worker_id}"
+            )
+        return expected_version + 1
+
+    def save_tag(self, tag: CapabilityTag) -> CapabilityTag:
+        row = self.connection.execute(
+            "SELECT * FROM capability_tags WHERE tag=?", (tag.tag,)
+        ).fetchone()
+        if row is not None:
+            existing = _model(CapabilityTag, row)
+            if existing.model_dump(exclude={"created_at"}) != tag.model_dump(
+                exclude={"created_at"}
+            ):
+                raise ImmutableRecordConflictError(
+                    f"capability tag {tag.tag} has another definition"
+                )
+            return existing
+        _insert(self.connection, "capability_tags", _values(tag))
+        return tag
+
+    def get_tag(self, tag: str) -> Optional[CapabilityTag]:
+        row = self.connection.execute(
+            "SELECT * FROM capability_tags WHERE tag=?", (tag,)
+        ).fetchone()
+        return None if row is None else _model(CapabilityTag, row)
+
+    def list_tags(self) -> list[CapabilityTag]:
+        rows = self.connection.execute(
+            "SELECT * FROM capability_tags ORDER BY category,tag"
+        ).fetchall()
+        return [_model(CapabilityTag, row) for row in rows]
+
+    def create_reservation(self, reservation: CapacityReservation) -> None:
+        _insert(
+            self.connection,
+            "worker_capacity_reservations",
+            _values(reservation),
+        )
+
+    def get_reservation(
+        self, reservation_id: str
+    ) -> Optional[CapacityReservation]:
+        row = self.connection.execute(
+            "SELECT * FROM worker_capacity_reservations WHERE id=?",
+            (reservation_id,),
+        ).fetchone()
+        return None if row is None else _model(CapacityReservation, row)
+
+    def update_reservation(self, reservation: CapacityReservation) -> None:
+        data = _values(reservation)
+        data.pop("id")
+        _replace_with_cas(
+            self.connection,
+            "worker_capacity_reservations",
+            data,
+            "id=? AND status='RESERVED'",
+            (reservation.id,),
+        )
+
+    def active_attempt_count(self, worker_id: str) -> int:
+        return self.connection.execute(
+            "SELECT COUNT(*) FROM task_attempts ta "
+            "JOIN run_workers rw ON rw.id=ta.worker_id "
+            "WHERE rw.worker_spec_id=? AND ta.status IN "
+            "('DISPATCH_READY','RUNNING','UNKNOWN')",
+            (worker_id,),
+        ).fetchone()[0]
+
+    def active_task_count(self, worker_id: str) -> int:
+        return self.connection.execute(
+            "SELECT COUNT(DISTINCT ta.task_id) FROM task_attempts ta "
+            "JOIN run_workers rw ON rw.id=ta.worker_id "
+            "WHERE rw.worker_spec_id=? AND ta.status IN "
+            "('DISPATCH_READY','RUNNING','UNKNOWN')",
+            (worker_id,),
+        ).fetchone()[0]
+
+    def reserved_capacity(self, worker_id: str) -> int:
+        return self.connection.execute(
+            "SELECT COUNT(*) FROM worker_capacity_reservations r "
+            "WHERE r.worker_id=? AND r.status='RESERVED' "
+            "AND (r.attempt_id IS NULL OR NOT EXISTS "
+            "(SELECT 1 FROM task_attempts ta WHERE ta.id=r.attempt_id))",
+            (worker_id,),
+        ).fetchone()[0]
+
+    def pending_approval_count(self, worker_id: str) -> int:
+        return self.connection.execute(
+            "SELECT COUNT(DISTINCT a.id) FROM approvals a "
+            "JOIN task_attempts ta ON ta.task_id=a.task_id "
+            "JOIN run_workers rw ON rw.id=ta.worker_id "
+            "WHERE rw.worker_spec_id=? AND a.status='PENDING'",
+            (worker_id,),
+        ).fetchone()[0]
+
+    def save_drain(self, drain: WorkerDrain) -> None:
+        _insert(self.connection, "worker_drains", _values(drain))
+
+    def get_drain(self, drain_id: str) -> Optional[WorkerDrain]:
+        row = self.connection.execute(
+            "SELECT * FROM worker_drains WHERE id=?", (drain_id,)
+        ).fetchone()
+        return None if row is None else _model(WorkerDrain, row)
+
+    def get_drain_by_command(self, command_id: str) -> Optional[WorkerDrain]:
+        row = self.connection.execute(
+            "SELECT * FROM worker_drains WHERE command_id=?", (command_id,)
+        ).fetchone()
+        return None if row is None else _model(WorkerDrain, row)
+
+    def get_active_drain(self, worker_id: str) -> Optional[WorkerDrain]:
+        row = self.connection.execute(
+            "SELECT * FROM worker_drains WHERE worker_id=? "
+            "AND status='DRAINING' ORDER BY created_at DESC LIMIT 1",
+            (worker_id,),
+        ).fetchone()
+        return None if row is None else _model(WorkerDrain, row)
+
+    def list_active_drains(self) -> list[WorkerDrain]:
+        rows = self.connection.execute(
+            "SELECT * FROM worker_drains WHERE status='DRAINING' "
+            "ORDER BY created_at,id"
+        ).fetchall()
+        return [_model(WorkerDrain, row) for row in rows]
+
+    def update_drain(self, drain: WorkerDrain, expected_version: int) -> None:
+        data = _values(drain)
+        data.pop("id")
+        _replace_with_cas(
+            self.connection,
+            "worker_drains",
+            data,
+            "id=? AND version=?",
+            (drain.id, expected_version),
+        )
+
+    def append_event(self, event: RegistryEvent) -> RegistryEvent:
+        data = _values(event, self._EVENT_JSON)
+        if data["id"] is None:
+            data.pop("id")
+        columns = ",".join(data)
+        placeholders = ",".join("?" for _ in data)
+        cursor = self.connection.execute(
+            f"INSERT INTO worker_registry_events ({columns}) "
+            f"VALUES ({placeholders})",
+            tuple(data.values()),
+        )
+        return event.model_copy(update={"id": cursor.lastrowid})
+
+    def list_events(self, worker_id: str) -> list[RegistryEvent]:
+        rows = self.connection.execute(
+            "SELECT * FROM worker_registry_events WHERE worker_id=? ORDER BY id",
+            (worker_id,),
+        ).fetchall()
+        return [
+            _model(RegistryEvent, row, json_fields=self._EVENT_JSON)
+            for row in rows
+        ]
 
 
 class SQLiteMetricsRepository:

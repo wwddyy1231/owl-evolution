@@ -82,6 +82,25 @@ class WorkerStatus(StringEnum):
     QUARANTINED = "QUARANTINED"
 
 
+class RegistryWorkerStatus(StringEnum):
+    ACTIVE = "ACTIVE"
+    INACTIVE = "INACTIVE"
+    DRAINING = "DRAINING"
+    RETIRED = "RETIRED"
+
+
+class CapacityReservationStatus(StringEnum):
+    RESERVED = "RESERVED"
+    RELEASED = "RELEASED"
+
+
+class DrainStatus(StringEnum):
+    DRAINING = "DRAINING"
+    COMPLETED = "COMPLETED"
+    CANCELLED = "CANCELLED"
+    TIMED_OUT = "TIMED_OUT"
+
+
 class ToolPolicy(StringEnum):
     READ_ONLY = "READ_ONLY"
     IDEMPOTENT = "IDEMPOTENT"

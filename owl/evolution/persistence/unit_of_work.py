@@ -17,6 +17,7 @@ from .sqlite_repositories import (
     SQLiteCheckpointRepository,
     SQLiteEventRepository,
     SQLiteMetricsRepository,
+    SQLiteRegistryRepository,
     SQLiteRunRepository,
     SQLiteTaskRepository,
     SQLiteToolExecutionRepository,
@@ -65,6 +66,7 @@ class RepositoryUnitOfWork:
             self.attempts = SQLiteAttemptRepository(self.connection)
             self.events = SQLiteEventRepository(self.connection)
             self.metrics = SQLiteMetricsRepository(self.connection)
+            self.registry = SQLiteRegistryRepository(self.connection)
             self.checkpoints = SQLiteCheckpointRepository(self.connection)
             self.tools = SQLiteToolExecutionRepository(self.connection)
             self.workers = SQLiteWorkerRepository(self.connection)
