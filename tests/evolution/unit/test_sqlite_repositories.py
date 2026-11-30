@@ -63,7 +63,7 @@ def create_run() -> Run:
 
 
 def test_empty_database_migration_and_repeated_startup(database):
-    assert migrate(database) == 4
+    assert migrate(database) == 5
     connection = open_connection(database)
     try:
         tables = {
@@ -83,12 +83,16 @@ def test_empty_database_migration_and_repeated_startup(database):
             "planning_policy_versions", "task_requirements_versions",
             "adaptive_workforce_plans", "adaptive_replanning_events",
             "adaptive_command_receipts",
+            "ranking_policy_versions", "candidate_sets",
+            "assignment_candidates", "candidate_authorizations",
+            "assignment_records", "assignment_events",
+            "assignment_command_receipts",
         } <= tables
         assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         assert connection.execute("PRAGMA synchronous").fetchone()[0] == 2
         assert connection.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
-        assert connection.execute("SELECT count(*) FROM schema_migrations").fetchone()[0] == 4
+        assert connection.execute("SELECT count(*) FROM schema_migrations").fetchone()[0] == 5
     finally:
         connection.close()
 

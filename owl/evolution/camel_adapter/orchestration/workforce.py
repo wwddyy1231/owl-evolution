@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional, Sequence
 from uuid import UUID, uuid4, uuid5
@@ -28,18 +30,26 @@ from camel.societies.workforce.workforce import (
     check_if_running,
 )
 from camel.societies.workforce.workforce_callback import WorkforceCallback
-from camel.societies.workforce.utils import RecoveryStrategy
+from camel.societies.workforce.utils import RecoveryStrategy, TaskAssignResult
 from camel.tasks import Task
 from camel.tasks.task import TaskState
 
+from owl.evolution.adaptive import AdaptiveWorkforceService, PlanStatus
+from owl.evolution.assignment import (
+    AssignmentGuardError,
+    AtomicAssignmentDispatcher,
+    CandidateAuthorizationService,
+    CandidateSelector,
+)
 from owl.evolution.domain.enums import (
     ApprovalStatus,
     AttemptStatus,
     CheckpointKind,
+    RegistryWorkerStatus,
     RunStatus,
     TaskStatus,
+    WorkerStatus,
 )
-from owl.evolution.adaptive import AdaptiveWorkforceService, PlanStatus
 from owl.evolution.domain.models import Approval, DurableTask, TaskAttempt
 from owl.evolution.persistence import (
     OptimisticLockError,
@@ -103,6 +113,42 @@ class _ObservedTaskChannel:
         except Exception as exc:
             self.failure = exc
             raise
+
+
+class _GuardedTaskChannel:
+    def __init__(self, channel: Any, validator: Any) -> None:
+        self._channel = channel
+        self._validator = validator
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._channel, name)
+
+    async def post_task(self, task: Task, publisher_id: str, assignee_id: str):
+        self._validator(task, assignee_id)
+        return await self._channel.post_task(task, publisher_id, assignee_id)
+
+
+@dataclass(frozen=True, slots=True)
+class _AssignmentScope:
+    task_id: str
+    candidate_runtime_ids: frozenset[str]
+    candidate_set_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingAssignment:
+    candidate_id: str
+    authorization_id: str
+    candidate_set_id: str
+    worker_id: str
+    run_worker_id: str
+    runtime_worker_id: str
+    plan_id: str
+
+
+_ASSIGNMENT_SCOPE: contextvars.ContextVar[_AssignmentScope | None] = (
+    contextvars.ContextVar("owl_assignment_scope", default=None)
+)
 
 
 class _DurableCallbackAdapter(WorkforceCallback):
@@ -213,6 +259,9 @@ class DurableWorkforce(Workforce):
         self.persistence_callback = durable_callback
         self.fact_buffer: FactBuffer = durable_callback.buffer
         self._dispatch_lock = asyncio.Lock()
+        self._pending_assignments: dict[str, _PendingAssignment] = {}
+        self._adaptive_plan_overrides: dict[str, str] = {}
+        self._assignment_exclusions: dict[str, tuple[str, ...]] = {}
         super().__init__(
             description=description,
             children=children,
@@ -235,6 +284,13 @@ class DurableWorkforce(Workforce):
             fault_controller=self.fault_controller,
         )
         self._validate_durable_children()
+        if hasattr(self, "_channel"):
+            guarded_channel = _GuardedTaskChannel(
+                self._channel, self._validate_channel_assignment
+            )
+            self._channel = guarded_channel
+            for child in self._children:
+                child._channel = guarded_channel
 
     def _validate_durable_children(self) -> None:
         for child in self._children:
@@ -265,6 +321,38 @@ class DurableWorkforce(Workforce):
             write=False,
         )
         return registered is not None
+
+    @check_if_running(False)
+    def set_channel(self, channel: Any) -> None:
+        guarded = (
+            channel
+            if isinstance(channel, _GuardedTaskChannel)
+            else _GuardedTaskChannel(channel, self._validate_channel_assignment)
+        )
+        self._channel = guarded
+        for child in self._children:
+            child._channel = guarded
+
+    def bind_adaptive_plan(self, camel_task_id: str, plan_id: str) -> None:
+        """Bind a persisted T8 plan without mutating the planned task version."""
+
+        durable = self.task_mapper.get_task(camel_task_id)
+        if durable is None:
+            raise AssignmentGuardError("cannot bind a plan to an unknown task")
+        plan = AdaptiveWorkforceService(self.config).get_plan(plan_id)
+        if plan.run_id != self.run_id or plan.task_id != durable.id:
+            raise AssignmentGuardError("adaptive plan belongs to another task or run")
+        validation = AdaptiveWorkforceService(self.config).validate_for_execution(
+            plan_id
+        )
+        if not validation.valid:
+            raise AssignmentGuardError(
+                "cannot bind stale plan: " + "; ".join(validation.stale_reasons)
+            )
+        overrides = getattr(self, "_adaptive_plan_overrides", None)
+        if overrides is None:
+            overrides = self._adaptive_plan_overrides = {}
+        overrides[camel_task_id] = plan_id
 
     def add_single_agent_worker(
         self,
@@ -699,6 +787,149 @@ class DurableWorkforce(Workforce):
         self.flush_callback_facts()
         return result
 
+    def _get_valid_worker_ids(self) -> set:
+        values = Workforce._get_valid_worker_ids(self)
+        scope = _ASSIGNMENT_SCOPE.get()
+        if scope is None:
+            return values
+        return values.intersection(scope.candidate_runtime_ids)
+
+    def _get_child_nodes_info(self) -> str:
+        scope = _ASSIGNMENT_SCOPE.get()
+        if scope is None:
+            return Workforce._get_child_nodes_info(self)
+        return "".join(
+            f"<{child.node_id}>:<{child.description}>:<{self._get_node_info(child)}>\n"
+            for child in self._children
+            if child.node_id in scope.candidate_runtime_ids
+        )
+
+    async def _handle_task_assignment_fallbacks(self, tasks: list[Task]) -> list:
+        scope = _ASSIGNMENT_SCOPE.get()
+        if scope is not None:
+            raise AssignmentGuardError(
+                "unreviewed fallback worker creation is disabled in T9 scope"
+            )
+        return await Workforce._handle_task_assignment_fallbacks(self, tasks)
+
+    async def _find_assignee(self, tasks: list[Task]) -> TaskAssignResult:
+        if not tasks:
+            return TaskAssignResult(assignments=[])
+        if all(self._adaptive_plan_id_for_task(task) is None for task in tasks):
+            return await Workforce._find_assignee(self, tasks)
+
+        assignments = []
+        for task in tasks:
+            plan_id = self._adaptive_plan_id_for_task(task)
+            if plan_id is None:
+                result = await Workforce._find_assignee(self, [task])
+                assignments.extend(result.assignments)
+                continue
+            selection = CandidateSelector(self.config).select(
+                plan_id,
+                command_id=str(uuid4()),
+                exclude_worker_ids=self._assignment_exclusions.pop(task.id, ()),
+            )
+            by_runtime = {
+                item.runtime_worker_id: item
+                for item in selection.candidates
+                if item.candidate_id
+                in selection.candidate_set.top_candidate_ids
+            }
+            actual_children = {
+                child.node_id for child in self._children
+            }
+            allowed_runtime_ids = frozenset(by_runtime).intersection(actual_children)
+            if not allowed_runtime_ids:
+                raise AssignmentGuardError(
+                    f"task {task.id} has no eligible Top-K runtime worker"
+                )
+            scope = _AssignmentScope(
+                task_id=task.id,
+                candidate_runtime_ids=allowed_runtime_ids,
+                candidate_set_id=selection.candidate_set.candidate_set_id,
+            )
+            token = _ASSIGNMENT_SCOPE.set(scope)
+            try:
+                result = await Workforce._find_assignee(self, [task])
+            finally:
+                _ASSIGNMENT_SCOPE.reset(token)
+            if len(result.assignments) != 1:
+                raise AssignmentGuardError(
+                    f"Coordinator did not produce one assignment for task {task.id}"
+                )
+            assignment = result.assignments[0]
+            if assignment.task_id != task.id:
+                raise AssignmentGuardError("Coordinator returned another task ID")
+            candidate = by_runtime.get(assignment.assignee_id)
+            if candidate is None or assignment.assignee_id not in allowed_runtime_ids:
+                raise AssignmentGuardError(
+                    "Coordinator selected a worker outside the Top-K whitelist"
+                )
+            authorization = CandidateAuthorizationService(self.config).issue(
+                candidate.candidate_id,
+                command_id=str(uuid4()),
+            )
+            pending_assignments = getattr(self, "_pending_assignments", None)
+            if pending_assignments is None:
+                pending_assignments = self._pending_assignments = {}
+            pending_assignments[task.id] = _PendingAssignment(
+                candidate_id=candidate.candidate_id,
+                authorization_id=authorization.authorization_id,
+                candidate_set_id=candidate.candidate_set_id,
+                worker_id=candidate.worker_id,
+                run_worker_id=candidate.run_worker_id,
+                runtime_worker_id=candidate.runtime_worker_id,
+                plan_id=candidate.plan_id,
+            )
+            assignments.append(assignment)
+        return TaskAssignResult(assignments=assignments)
+
+    def _adaptive_plan_id_for_task(self, task: Task) -> str | None:
+        override = getattr(self, "_adaptive_plan_overrides", {}).get(task.id)
+        if override is not None:
+            return override
+        durable = self.task_mapper.get_task(task.id)
+        if durable is None:
+            return None
+        value = durable.additional_info_json.get("_owl_adaptive_plan_id")
+        return value if isinstance(value, str) and value else None
+
+    def _prepare_same_worker_assignment(
+        self, task: Task, runtime_worker_id: str, plan_id: str
+    ) -> None:
+        selection = CandidateSelector(self.config).select(
+            plan_id, command_id=str(uuid4())
+        )
+        candidate = next(
+            (
+                item
+                for item in selection.candidates
+                if item.runtime_worker_id == runtime_worker_id
+                and item.candidate_id in selection.candidate_set.top_candidate_ids
+            ),
+            None,
+        )
+        if candidate is None:
+            raise AssignmentGuardError(
+                "original worker is no longer an authorized Top-K candidate"
+            )
+        authorization = CandidateAuthorizationService(self.config).issue(
+            candidate.candidate_id, command_id=str(uuid4())
+        )
+        pending_assignments = getattr(self, "_pending_assignments", None)
+        if pending_assignments is None:
+            pending_assignments = self._pending_assignments = {}
+        pending_assignments[task.id] = _PendingAssignment(
+            candidate_id=candidate.candidate_id,
+            authorization_id=authorization.authorization_id,
+            candidate_set_id=candidate.candidate_set_id,
+            worker_id=candidate.worker_id,
+            run_worker_id=candidate.run_worker_id,
+            runtime_worker_id=candidate.runtime_worker_id,
+            plan_id=candidate.plan_id,
+        )
+
     async def _post_task(self, task: Task, assignee_id: str) -> None:
         child = next(
             (
@@ -727,7 +958,9 @@ class DurableWorkforce(Workforce):
             raise TaskAlreadyDispatched(
                 f"task {task.id} is {durable_task.status.value}; recovery is required"
             )
-        self._validate_adaptive_plan(durable_task)
+        plan_id = self._adaptive_plan_id_for_task(task)
+        if plan_id is not None:
+            self._validate_adaptive_plan(durable_task, plan_id=plan_id)
 
         context = self.context_builder.build(
             task,
@@ -739,17 +972,44 @@ class DurableWorkforce(Workforce):
             assignee_id,
             context,
         )
-        reservation_id = self._reserve_attempt_capacity(assignee_id, attempt)
-        try:
-            self._commit_before_dispatch(
-                durable_task.id,
-                attempt,
-                assignee_id,
-                context,
+        pending = getattr(self, "_pending_assignments", {}).get(task.id)
+        if plan_id is not None:
+            if pending is None:
+                raise AssignmentGuardError(
+                    "planned task is missing candidate authorization"
+                )
+            if pending.runtime_worker_id != assignee_id or pending.plan_id != plan_id:
+                raise AssignmentGuardError(
+                    "assignee does not match the pending candidate authorization"
+                )
+            if attempt.worker_id != pending.run_worker_id:
+                raise AssignmentGuardError(
+                    "runtime worker does not match the authorized RunWorker"
+                )
+            AtomicAssignmentDispatcher(self.config).commit(
+                candidate_id=pending.candidate_id,
+                authorization_id=pending.authorization_id,
+                runtime_worker_id=assignee_id,
+                attempt=attempt,
+                context=context,
+                command_id=str(
+                    uuid5(UUID(attempt.id), "atomic-assignment-command:v1")
+                ),
             )
-        except Exception:
-            self._release_uncommitted_capacity(reservation_id)
-            raise
+            self._pending_assignments.pop(task.id, None)
+            getattr(self, "_adaptive_plan_overrides", {}).pop(task.id, None)
+        else:
+            reservation_id = self._reserve_attempt_capacity(assignee_id, attempt)
+            try:
+                self._commit_before_dispatch(
+                    durable_task.id,
+                    attempt,
+                    assignee_id,
+                    context,
+                )
+            except Exception:
+                self._release_uncommitted_capacity(reservation_id)
+                raise
         self.fault_controller.check(DurabilityFaultStage.AFTER_CP2)
         lock = getattr(self, "_dispatch_lock", None)
         if lock is None:
@@ -778,8 +1038,10 @@ class DurableWorkforce(Workforce):
                 ) from failure
         self.flush_callback_facts()
 
-    def _validate_adaptive_plan(self, task: DurableTask) -> None:
-        plan_id = task.additional_info_json.get("_owl_adaptive_plan_id")
+    def _validate_adaptive_plan(
+        self, task: DurableTask, *, plan_id: str | None = None
+    ) -> None:
+        plan_id = plan_id or task.additional_info_json.get("_owl_adaptive_plan_id")
         if plan_id is None:
             return
         if not isinstance(plan_id, str) or not plan_id:
@@ -799,6 +1061,87 @@ class DurableWorkforce(Workforce):
             raise StaleAdaptivePlanError(
                 f"adaptive plan {plan_id} is not dispatchable: {details}"
             )
+
+    def _validate_channel_assignment(self, task: Task, assignee_id: str) -> None:
+        durable = self.task_mapper.get_task(task.id)
+        if durable is None:
+            raise AssignmentGuardError("channel task is missing durable identity")
+        plan_id = getattr(self, "_adaptive_plan_overrides", {}).get(
+            task.id,
+            durable.additional_info_json.get("_owl_adaptive_plan_id"),
+        )
+        if not isinstance(plan_id, str) or not plan_id:
+            return
+        assignment_id = durable.additional_info_json.get("_owl_assignment_id")
+        attempt_id = durable.additional_info_json.get("_owl_attempt_id")
+        candidate_id = durable.additional_info_json.get("_owl_candidate_id")
+        authorization_id = durable.additional_info_json.get(
+            "_owl_authorization_id"
+        )
+        if not all(
+            isinstance(value, str) and value
+            for value in (
+                assignment_id,
+                attempt_id,
+                candidate_id,
+                authorization_id,
+            )
+        ):
+            raise AssignmentGuardError(
+                "planned channel dispatch lacks committed assignment credentials"
+            )
+
+        def validate(uow: RepositoryUnitOfWork) -> None:
+            assignment = uow.assignment.get_assignment(assignment_id)
+            attempt = uow.attempts.get(attempt_id)
+            authorization = uow.assignment.get_authorization(authorization_id)
+            candidate = uow.assignment.get_candidate(candidate_id)
+            reservation = uow.registry.get_reservation(attempt_id)
+            if assignment is None or attempt is None or authorization is None:
+                raise AssignmentGuardError("committed assignment record is missing")
+            if candidate is None or reservation is None:
+                raise AssignmentGuardError("assignment evidence is incomplete")
+            if (
+                assignment.attempt_id != attempt_id
+                or assignment.task_id != durable.id
+                or assignment.runtime_worker_id != assignee_id
+                or assignment.candidate_id != candidate_id
+                or assignment.authorization_id != authorization_id
+                or assignment.plan_id != plan_id
+            ):
+                raise AssignmentGuardError("channel assignment evidence mismatch")
+            if (
+                attempt.status is not AttemptStatus.DISPATCH_READY
+                or durable.status is not TaskStatus.DISPATCH_READY
+            ):
+                raise AssignmentGuardError("assignment is not dispatch ready")
+            if (
+                authorization.status.value != "CONSUMED"
+                or authorization.consumed_attempt_id != attempt_id
+            ):
+                raise AssignmentGuardError("authorization was not consumed")
+            registry = uow.registry.get_worker(candidate.worker_id)
+            run_worker = uow.registry.active_run_worker(
+                self.run_id, assignee_id
+            )
+            if (
+                registry is None
+                or registry.status is not RegistryWorkerStatus.ACTIVE
+                or run_worker is None
+                or run_worker.status is not WorkerStatus.ACTIVE
+                or run_worker.id != candidate.run_worker_id
+                or registry.current_spec_version != candidate.worker_spec_version
+            ):
+                raise AssignmentGuardError(
+                    "worker changed before TaskChannel dispatch"
+                )
+            if (
+                reservation.worker_id != candidate.worker_id
+                or reservation.attempt_id != attempt_id
+            ):
+                raise AssignmentGuardError("capacity reservation mismatch")
+
+        RepositoryUnitOfWork.execute(self.config, validate, write=False)
 
     def _reserve_attempt_capacity(
         self, runtime_worker_id: str, attempt: TaskAttempt
@@ -1108,6 +1451,33 @@ class DurableWorkforce(Workforce):
             projection_updates=(update,),
         )
         self.fault_controller.check(DurabilityFaultStage.AFTER_CP4)
+        plan_id = durable.additional_info_json.get("_owl_adaptive_plan_id")
+        if isinstance(plan_id, str) and plan_id:
+            replanned = AdaptiveWorkforceService(self.config).replan(
+                plan_id,
+                command_id=str(uuid4()),
+                trigger_reason=f"RECOVERY_{strategy.value.upper()}",
+            ).plan
+            self._adaptive_plan_overrides[task.id] = replanned.id
+            run_worker = RepositoryUnitOfWork.execute(
+                self.config,
+                lambda uow: uow.registry.active_run_worker(
+                    self.run_id, original_assignee
+                ),
+                write=False,
+            )
+            if run_worker is None:
+                raise AssignmentGuardError(
+                    "recovery worker is no longer an active RunWorker"
+                )
+            if strategy is RecoveryStrategy.REASSIGN:
+                self._assignment_exclusions[task.id] = (
+                    run_worker.worker_spec_id,
+                )
+            elif strategy in {RecoveryStrategy.RETRY, RecoveryStrategy.REPLAN}:
+                self._prepare_same_worker_assignment(
+                    task, original_assignee, replanned.id
+                )
         return await Workforce._apply_recovery_strategy(
             self, task, recovery_decision, original_assignee
         )

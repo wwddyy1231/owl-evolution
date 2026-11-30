@@ -12,6 +12,7 @@ from typing import Optional, TypeVar
 from .connection import SQLiteConfig, open_connection
 from .sqlite_repositories import (
     SQLiteAdaptiveRepository,
+    SQLiteAssignmentRepository,
     SQLiteApprovalRepository,
     SQLiteArtifactRepository,
     SQLiteAttemptRepository,
@@ -68,6 +69,7 @@ class RepositoryUnitOfWork:
             self.events = SQLiteEventRepository(self.connection)
             self.metrics = SQLiteMetricsRepository(self.connection)
             self.adaptive = SQLiteAdaptiveRepository(self.connection)
+            self.assignment = SQLiteAssignmentRepository(self.connection)
             self.registry = SQLiteRegistryRepository(self.connection)
             self.checkpoints = SQLiteCheckpointRepository(self.connection)
             self.tools = SQLiteToolExecutionRepository(self.connection)

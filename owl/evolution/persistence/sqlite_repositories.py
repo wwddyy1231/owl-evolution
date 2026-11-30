@@ -13,6 +13,14 @@ from owl.evolution.adaptive.models import (
     ReplanningEvent,
     TaskRequirements,
 )
+from owl.evolution.assignment.models import (
+    AssignmentEvent,
+    AssignmentRecord,
+    Candidate,
+    CandidateAuthorization,
+    CandidateSet,
+    RankingPolicyVersion,
+)
 from owl.evolution.domain.enums import RunStatus, TaskStatus
 from owl.evolution.domain.models import (
     Approval,
@@ -916,6 +924,314 @@ class SQLiteAdaptiveRepository:
             )
             for row in rows
         ]
+
+
+class SQLiteAssignmentRepository:
+    def __init__(self, connection: sqlite3.Connection):
+        self.connection = connection
+
+    def save_policy(self, policy: RankingPolicyVersion) -> RankingPolicyVersion:
+        existing = self.get_policy(policy.policy_id, policy.version)
+        if existing is not None:
+            if existing.model_dump(exclude={"created_at"}) != policy.model_dump(
+                exclude={"created_at"}
+            ):
+                raise ImmutableRecordConflictError(
+                    "ranking policy version already has another payload"
+                )
+            return existing
+        self.connection.execute(
+            "INSERT INTO ranking_policy_versions "
+            "(policy_id,version,algorithm,policy_hash,payload_json,created_at) "
+            "VALUES (?,?,?,?,?,?)",
+            (
+                policy.policy_id,
+                policy.version,
+                policy.algorithm,
+                policy.policy_hash,
+                policy.model_dump_json(),
+                policy.created_at.isoformat(),
+            ),
+        )
+        return policy
+
+    def get_policy(
+        self, policy_id: str, version: int
+    ) -> Optional[RankingPolicyVersion]:
+        row = self.connection.execute(
+            "SELECT payload_json FROM ranking_policy_versions "
+            "WHERE policy_id=? AND version=?",
+            (policy_id, version),
+        ).fetchone()
+        return None if row is None else RankingPolicyVersion.model_validate_json(
+            row["payload_json"]
+        )
+
+    def save_candidate_set(
+        self, value: CandidateSet, candidates: tuple[Candidate, ...]
+    ) -> CandidateSet:
+        row = self.connection.execute(
+            "SELECT payload_json FROM candidate_sets WHERE run_id=? AND task_id=? "
+            "AND input_hash=?",
+            (value.run_id, value.task_id, value.input_hash),
+        ).fetchone()
+        if row is not None:
+            return CandidateSet.model_validate_json(row["payload_json"])
+        if set(value.candidate_ids) != {item.candidate_id for item in candidates}:
+            raise ValueError("candidate set IDs do not match candidate payloads")
+        self.connection.execute(
+            "INSERT INTO candidate_sets "
+            "(candidate_set_id,run_id,task_id,plan_id,plan_version,"
+            "ranking_policy_id,ranking_policy_version,status,input_hash,expires_at,"
+            "payload_json,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                value.candidate_set_id,
+                value.run_id,
+                value.task_id,
+                value.plan_id,
+                value.plan_version,
+                value.ranking_policy_id,
+                value.ranking_policy_version,
+                value.status.value,
+                value.input_hash,
+                value.expires_at.isoformat(),
+                value.model_dump_json(),
+                value.created_at.isoformat(),
+            ),
+        )
+        for candidate in candidates:
+            self.connection.execute(
+                "INSERT INTO assignment_candidates "
+                "(candidate_id,candidate_set_id,worker_id,worker_spec_id,"
+                "worker_spec_version,run_worker_id,runtime_worker_id,eligibility,"
+                "rank,ranking_score,payload_json,created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    candidate.candidate_id,
+                    candidate.candidate_set_id,
+                    candidate.worker_id,
+                    candidate.worker_spec_id,
+                    candidate.worker_spec_version,
+                    candidate.run_worker_id,
+                    candidate.runtime_worker_id,
+                    int(candidate.eligibility),
+                    candidate.rank,
+                    candidate.ranking_score,
+                    candidate.model_dump_json(),
+                    candidate.created_at.isoformat(),
+                ),
+            )
+        return value
+
+    def get_candidate_set(self, value_id: str) -> Optional[CandidateSet]:
+        row = self.connection.execute(
+            "SELECT payload_json FROM candidate_sets WHERE candidate_set_id=?",
+            (value_id,),
+        ).fetchone()
+        return None if row is None else CandidateSet.model_validate_json(
+            row["payload_json"]
+        )
+
+    def latest_candidate_set(
+        self, run_id: str, task_id: str
+    ) -> Optional[CandidateSet]:
+        row = self.connection.execute(
+            "SELECT payload_json FROM candidate_sets WHERE run_id=? AND task_id=? "
+            "ORDER BY created_at DESC,candidate_set_id DESC LIMIT 1",
+            (run_id, task_id),
+        ).fetchone()
+        return None if row is None else CandidateSet.model_validate_json(
+            row["payload_json"]
+        )
+
+    def list_candidate_sets(self, run_id: str, task_id: str) -> list[CandidateSet]:
+        rows = self.connection.execute(
+            "SELECT payload_json FROM candidate_sets WHERE run_id=? AND task_id=? "
+            "ORDER BY created_at,candidate_set_id",
+            (run_id, task_id),
+        ).fetchall()
+        return [CandidateSet.model_validate_json(row["payload_json"]) for row in rows]
+
+    def get_candidate(self, candidate_id: str) -> Optional[Candidate]:
+        row = self.connection.execute(
+            "SELECT payload_json FROM assignment_candidates WHERE candidate_id=?",
+            (candidate_id,),
+        ).fetchone()
+        return None if row is None else Candidate.model_validate_json(
+            row["payload_json"]
+        )
+
+    def list_candidates(self, candidate_set_id: str) -> list[Candidate]:
+        rows = self.connection.execute(
+            "SELECT payload_json FROM assignment_candidates "
+            "WHERE candidate_set_id=? ORDER BY eligibility DESC,rank,candidate_id",
+            (candidate_set_id,),
+        ).fetchall()
+        return [Candidate.model_validate_json(row["payload_json"]) for row in rows]
+
+    def save_authorization(
+        self, value: CandidateAuthorization
+    ) -> CandidateAuthorization:
+        existing = self.get_authorization_by_command(value.command_id)
+        if existing is not None:
+            if existing.model_dump(exclude={"created_at"}) != value.model_dump(
+                exclude={"created_at"}
+            ):
+                raise ImmutableRecordConflictError(
+                    "authorization command already has another payload"
+                )
+            return existing
+        self.connection.execute(
+            "INSERT INTO candidate_authorizations "
+            "(authorization_id,candidate_id,candidate_set_id,worker_id,task_id,"
+            "run_id,plan_id,plan_version,command_id,status,expires_at,"
+            "consumed_attempt_id,payload_json,created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                value.authorization_id,
+                value.candidate_id,
+                value.candidate_set_id,
+                value.worker_id,
+                value.task_id,
+                value.run_id,
+                value.plan_id,
+                value.plan_version,
+                value.command_id,
+                value.status.value,
+                value.expires_at.isoformat(),
+                value.consumed_attempt_id,
+                value.model_dump_json(),
+                value.created_at.isoformat(),
+            ),
+        )
+        return value
+
+    def get_authorization(
+        self, authorization_id: str
+    ) -> Optional[CandidateAuthorization]:
+        row = self.connection.execute(
+            "SELECT payload_json FROM candidate_authorizations "
+            "WHERE authorization_id=?",
+            (authorization_id,),
+        ).fetchone()
+        return None if row is None else CandidateAuthorization.model_validate_json(
+            row["payload_json"]
+        )
+
+    def get_authorization_by_command(
+        self, command_id: str
+    ) -> Optional[CandidateAuthorization]:
+        row = self.connection.execute(
+            "SELECT payload_json FROM candidate_authorizations WHERE command_id=?",
+            (command_id,),
+        ).fetchone()
+        return None if row is None else CandidateAuthorization.model_validate_json(
+            row["payload_json"]
+        )
+
+    def update_authorization(
+        self, value: CandidateAuthorization, expected_status: str
+    ) -> None:
+        cursor = self.connection.execute(
+            "UPDATE candidate_authorizations SET status=?,consumed_attempt_id=?,"
+            "payload_json=? WHERE authorization_id=? AND status=?",
+            (
+                value.status.value,
+                value.consumed_attempt_id,
+                value.model_dump_json(),
+                value.authorization_id,
+                expected_status,
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise OptimisticLockError("authorization status changed concurrently")
+
+    def save_assignment(self, value: AssignmentRecord) -> AssignmentRecord:
+        existing = self.get_assignment_by_attempt(value.attempt_id)
+        if existing is not None:
+            if existing != value:
+                raise ImmutableRecordConflictError(
+                    "attempt already has another assignment"
+                )
+            return existing
+        self.connection.execute(
+            "INSERT INTO assignment_records "
+            "(assignment_id,run_id,task_id,attempt_id,worker_id,run_worker_id,"
+            "candidate_set_id,candidate_id,authorization_id,plan_id,"
+            "previous_assignment_id,reassignment_reason,status,payload_json,created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                value.assignment_id,
+                value.run_id,
+                value.task_id,
+                value.attempt_id,
+                value.worker_id,
+                value.run_worker_id,
+                value.candidate_set_id,
+                value.candidate_id,
+                value.authorization_id,
+                value.plan_id,
+                value.previous_assignment_id,
+                value.reassignment_reason,
+                value.status.value,
+                value.model_dump_json(),
+                value.created_at.isoformat(),
+            ),
+        )
+        return value
+
+    def get_assignment(self, assignment_id: str) -> Optional[AssignmentRecord]:
+        row = self.connection.execute(
+            "SELECT payload_json FROM assignment_records WHERE assignment_id=?",
+            (assignment_id,),
+        ).fetchone()
+        return None if row is None else AssignmentRecord.model_validate_json(
+            row["payload_json"]
+        )
+
+    def get_assignment_by_attempt(
+        self, attempt_id: str
+    ) -> Optional[AssignmentRecord]:
+        row = self.connection.execute(
+            "SELECT payload_json FROM assignment_records WHERE attempt_id=?",
+            (attempt_id,),
+        ).fetchone()
+        return None if row is None else AssignmentRecord.model_validate_json(
+            row["payload_json"]
+        )
+
+    def list_assignments(self, run_id: str, task_id: str) -> list[AssignmentRecord]:
+        rows = self.connection.execute(
+            "SELECT payload_json FROM assignment_records WHERE run_id=? AND task_id=? "
+            "ORDER BY created_at,assignment_id",
+            (run_id, task_id),
+        ).fetchall()
+        return [AssignmentRecord.model_validate_json(row["payload_json"]) for row in rows]
+
+    def append_event(self, value: AssignmentEvent) -> AssignmentEvent:
+        self.connection.execute(
+            "INSERT INTO assignment_events "
+            "(event_id,assignment_id,run_id,task_id,event_type,payload_json,created_at) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (
+                value.event_id,
+                value.assignment_id,
+                value.run_id,
+                value.task_id,
+                value.event_type,
+                value.model_dump_json(),
+                value.created_at.isoformat(),
+            ),
+        )
+        return value
+
+    def list_events(self, assignment_id: str) -> list[AssignmentEvent]:
+        rows = self.connection.execute(
+            "SELECT payload_json FROM assignment_events WHERE assignment_id=? "
+            "ORDER BY created_at,event_id",
+            (assignment_id,),
+        ).fetchall()
+        return [AssignmentEvent.model_validate_json(row["payload_json"]) for row in rows]
 
 
 class SQLiteMetricsRepository:
