@@ -22,9 +22,11 @@ from owl.evolution.domain.models import (
     Checkpoint,
     DurableTask,
     ExecutionEvent,
+    ScoringPolicyVersion,
     TaskAttempt,
     TaskDependency,
     UUIDString,
+    WorkerMetricsSnapshot,
 )
 from owl.evolution.domain.transitions import (
     transition_approval_status,
@@ -276,6 +278,27 @@ class AtomicStateCommitter:
                 ),
             )
             return receipt
+
+        return RepositoryUnitOfWork.execute(self.config, operation)
+
+    def commit_metrics_snapshot(
+        self,
+        policy: ScoringPolicyVersion,
+        snapshot: WorkerMetricsSnapshot,
+    ) -> WorkerMetricsSnapshot:
+        """Atomically append an immutable policy and metrics snapshot."""
+
+        def operation(uow: RepositoryUnitOfWork) -> WorkerMetricsSnapshot:
+            stored_policy = uow.metrics.save_policy(policy)
+            self._fault("after_metrics_policy")
+            if (
+                stored_policy.policy_id != snapshot.scoring_policy_id
+                or stored_policy.version != snapshot.scoring_policy_version
+            ):
+                raise ValueError("snapshot references another scoring policy")
+            stored_snapshot = uow.metrics.save_snapshot(snapshot)
+            self._fault("after_metrics_snapshot")
+            return stored_snapshot
 
         return RepositoryUnitOfWork.execute(self.config, operation)
 

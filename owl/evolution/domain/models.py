@@ -376,6 +376,104 @@ class WorkerMetrics(DomainModel):
         return self
 
 
+class ScoringPolicyVersion(DomainModel):
+    """Immutable, persisted inputs for a reproducible capability score."""
+
+    policy_id: NonEmptyString
+    version: int = Field(gt=0)
+    weights: dict[str, float]
+    priors: dict[str, float]
+    parameters: dict[str, float]
+    formula_hash: Sha256
+    created_at: UtcDateTime = Field(default_factory=utc_now)
+
+    @model_validator(mode="after")
+    def validate_policy(self) -> ScoringPolicyVersion:
+        required_weights = {
+            "success",
+            "quality",
+            "reliability",
+            "latency",
+            "cost",
+            "capability_fit",
+        }
+        required_priors = {"success", "quality", "reliability"}
+        required_parameters = {
+            "bayesian_strength",
+            "minimum_sample_size",
+            "full_confidence_sample_size",
+            "confidence_floor",
+            "target_latency_seconds",
+            "target_cost",
+        }
+        if set(self.weights) != required_weights:
+            raise ValueError("scoring weights have unsupported or missing dimensions")
+        if set(self.priors) != required_priors:
+            raise ValueError("scoring priors have unsupported or missing dimensions")
+        if set(self.parameters) != required_parameters:
+            raise ValueError("scoring parameters have unsupported or missing values")
+        if not self.weights or any(value < 0 for value in self.weights.values()):
+            raise ValueError("scoring weights must be non-negative and non-empty")
+        if abs(sum(self.weights.values()) - 1.0) > 1e-9:
+            raise ValueError("scoring weights must sum to 1")
+        if any(not 0 <= value <= 1 for value in self.priors.values()):
+            raise ValueError("scoring priors must be between 0 and 1")
+        if any(value < 0 for value in self.parameters.values()):
+            raise ValueError("scoring parameters must not be negative")
+        if not 0 <= self.parameters["confidence_floor"] <= 1:
+            raise ValueError("confidence_floor must be between 0 and 1")
+        for name in (
+            "bayesian_strength",
+            "minimum_sample_size",
+            "full_confidence_sample_size",
+            "target_latency_seconds",
+            "target_cost",
+        ):
+            if self.parameters[name] <= 0:
+                raise ValueError(f"{name} must be positive")
+        return self
+
+
+class WorkerMetricsSnapshot(DomainModel):
+    """An immutable evaluation tied to one policy and event watermark."""
+
+    id: UUIDString = Field(default_factory=new_uuid)
+    worker_spec_id: UUIDString
+    worker_spec_version: int = Field(gt=0)
+    task_category: NonEmptyString
+    raw_metrics: dict[str, JsonValue]
+    normalized_metrics: dict[str, JsonValue]
+    capability_score: Optional[float] = Field(default=None, ge=0, le=100)
+    evaluation_status: Literal["EVALUATED", "INSUFFICIENT_DATA", "NO_DATA"]
+    confidence: float = Field(ge=0, le=1)
+    sample_count: int = Field(ge=0)
+    scoring_policy_id: NonEmptyString
+    scoring_policy_version: int = Field(gt=0)
+    metrics_spec_version: int = Field(gt=0)
+    metrics_watermark: int = Field(ge=0)
+    source_event_ids: list[int] = Field(default_factory=list)
+    observed_from: Optional[UtcDateTime] = None
+    observed_through: Optional[UtcDateTime] = None
+    evaluated_at: UtcDateTime = Field(default_factory=utc_now)
+
+    @model_validator(mode="after")
+    def validate_snapshot(self) -> WorkerMetricsSnapshot:
+        if self.source_event_ids != sorted(set(self.source_event_ids)):
+            raise ValueError("source_event_ids must be sorted and unique")
+        if any(event_id <= 0 for event_id in self.source_event_ids):
+            raise ValueError("source_event_ids must be positive")
+        if self.source_event_ids and self.source_event_ids[-1] > self.metrics_watermark:
+            raise ValueError("source event exceeds metrics watermark")
+        if self.observed_from and self.observed_through:
+            if self.observed_through < self.observed_from:
+                raise ValueError("observed_through must not precede observed_from")
+        if self.evaluation_status == "EVALUATED" and self.capability_score is None:
+            raise ValueError("evaluated snapshot requires capability_score")
+        if self.evaluation_status != "EVALUATED" and self.capability_score is not None:
+            raise ValueError("non-evaluated snapshot must not have capability_score")
+        return self
+
+
 class Approval(DomainModel):
     id: UUIDString = Field(default_factory=new_uuid)
     run_id: UUIDString

@@ -15,7 +15,7 @@ from .connection import (
     migrate,
     open_connection,
 )
-from .sqlite_repositories import OptimisticLockError
+from .sqlite_repositories import ImmutableRecordConflictError, OptimisticLockError
 from .unit_of_work import NestedUnitOfWorkError, RepositoryUnitOfWork
 
 __all__ = [
@@ -24,6 +24,7 @@ __all__ = [
     "CommandConflictError",
     "CommitReceipt",
     "InjectedCommitFailure",
+    "ImmutableRecordConflictError",
     "MigrationError",
     "NestedUnitOfWorkError",
     "OptimisticLockError",

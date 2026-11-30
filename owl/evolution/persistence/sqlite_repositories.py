@@ -17,10 +17,12 @@ from owl.evolution.domain.models import (
     ExecutionEvent,
     Run,
     RunWorker,
+    ScoringPolicyVersion,
     TaskAttempt,
     TaskDependency,
     ToolExecution,
     WorkerMetrics,
+    WorkerMetricsSnapshot,
     WorkerSpec,
 )
 
@@ -28,6 +30,10 @@ ModelT = TypeVar("ModelT", bound=DomainModel)
 
 
 class OptimisticLockError(RuntimeError):
+    pass
+
+
+class ImmutableRecordConflictError(RuntimeError):
     pass
 
 
@@ -209,6 +215,12 @@ class SQLiteTaskRepository:
         ).fetchall()
         return [_model(DurableTask, row, json_fields=self._JSON) for row in rows]
 
+    def list_all(self) -> list[DurableTask]:
+        rows = self.connection.execute(
+            "SELECT * FROM durable_tasks ORDER BY run_id,created_at,id"
+        ).fetchall()
+        return [_model(DurableTask, row, json_fields=self._JSON) for row in rows]
+
 
 class SQLiteAttemptRepository:
     _JSON = {"input_json", "token_usage_json"}
@@ -241,6 +253,14 @@ class SQLiteAttemptRepository:
         ).fetchall()
         return [_model(TaskAttempt, row, json_fields=self._JSON) for row in rows]
 
+    def list_terminal(self) -> list[TaskAttempt]:
+        rows = self.connection.execute(
+            "SELECT * FROM task_attempts WHERE status IN "
+            "('SUCCEEDED','FAILED','CANCELLED','UNKNOWN') "
+            "ORDER BY run_id,task_id,attempt_no"
+        ).fetchall()
+        return [_model(TaskAttempt, row, json_fields=self._JSON) for row in rows]
+
 
 class SQLiteEventRepository:
     _JSON = {"payload_json"}
@@ -270,6 +290,20 @@ class SQLiteEventRepository:
         rows = self.connection.execute(
             "SELECT * FROM execution_events WHERE run_id=? AND id>? ORDER BY id",
             (run_id, after_id),
+        ).fetchall()
+        return [_model(ExecutionEvent, row, json_fields=self._JSON) for row in rows]
+
+    def max_id(self) -> int:
+        return self.connection.execute(
+            "SELECT COALESCE(MAX(id),0) FROM execution_events"
+        ).fetchone()[0]
+
+    def list_through(
+        self, through_id: int, after_id: int = 0
+    ) -> list[ExecutionEvent]:
+        rows = self.connection.execute(
+            "SELECT * FROM execution_events WHERE id>? AND id<=? ORDER BY id",
+            (after_id, through_id),
         ).fetchall()
         return [_model(ExecutionEvent, row, json_fields=self._JSON) for row in rows]
 
@@ -382,6 +416,12 @@ class SQLiteWorkerRepository:
         ).fetchone()
         return None if row is None else _model(RunWorker, row)
 
+    def list_run_workers(self) -> list[RunWorker]:
+        rows = self.connection.execute(
+            "SELECT * FROM run_workers ORDER BY run_id,created_at,id"
+        ).fetchall()
+        return [_model(RunWorker, row) for row in rows]
+
     def update_run_worker(self, worker: RunWorker, expected_version: int) -> None:
         data = _values(worker)
         data.pop("id")
@@ -417,6 +457,132 @@ class SQLiteWorkerRepository:
             (spec_id, version, task_type),
         ).fetchone()
         return None if row is None else _model(WorkerMetrics, row)
+
+
+class SQLiteMetricsRepository:
+    _POLICY_JSON = {"weights", "priors", "parameters"}
+    _POLICY_RENAMES = {
+        "weights_json": "weights",
+        "priors_json": "priors",
+        "parameters_json": "parameters",
+    }
+    _SNAPSHOT_JSON = {"raw_metrics", "normalized_metrics", "source_event_ids"}
+    _SNAPSHOT_RENAMES = {
+        "raw_metrics_json": "raw_metrics",
+        "normalized_metrics_json": "normalized_metrics",
+        "source_event_ids_json": "source_event_ids",
+    }
+
+    def __init__(self, connection: sqlite3.Connection):
+        self.connection = connection
+
+    def _policy_values(self, policy: ScoringPolicyVersion) -> dict[str, Any]:
+        data = policy.model_dump(mode="json")
+        for field in self._POLICY_JSON:
+            data[f"{field}_json"] = _json_dump(data.pop(field))
+        return data
+
+    def save_policy(self, policy: ScoringPolicyVersion) -> ScoringPolicyVersion:
+        existing = self.get_policy(policy.policy_id, policy.version)
+        if existing is not None:
+            if existing.model_dump(exclude={"created_at"}) != policy.model_dump(
+                exclude={"created_at"}
+            ):
+                raise ImmutableRecordConflictError(
+                    "scoring policy version already exists with another payload"
+                )
+            return existing
+        _insert(self.connection, "scoring_policy_versions", self._policy_values(policy))
+        return policy
+
+    def get_policy(
+        self, policy_id: str, version: int
+    ) -> Optional[ScoringPolicyVersion]:
+        row = self.connection.execute(
+            "SELECT * FROM scoring_policy_versions WHERE policy_id=? AND version=?",
+            (policy_id, version),
+        ).fetchone()
+        return None if row is None else _model(
+            ScoringPolicyVersion,
+            row,
+            json_fields=self._POLICY_JSON,
+            renames=self._POLICY_RENAMES,
+        )
+
+    def _snapshot_values(self, snapshot: WorkerMetricsSnapshot) -> dict[str, Any]:
+        data = snapshot.model_dump(mode="json")
+        for field in self._SNAPSHOT_JSON:
+            data[f"{field}_json"] = _json_dump(data.pop(field))
+        return data
+
+    def _snapshot_from_row(self, row: sqlite3.Row) -> WorkerMetricsSnapshot:
+        return _model(
+            WorkerMetricsSnapshot,
+            row,
+            json_fields=self._SNAPSHOT_JSON,
+            renames=self._SNAPSHOT_RENAMES,
+        )
+
+    @staticmethod
+    def _snapshot_payload(snapshot: WorkerMetricsSnapshot) -> dict[str, Any]:
+        return snapshot.model_dump(exclude={"id", "evaluated_at"})
+
+    def save_snapshot(self, snapshot: WorkerMetricsSnapshot) -> WorkerMetricsSnapshot:
+        row = self.connection.execute(
+            "SELECT * FROM worker_metrics_snapshots WHERE worker_spec_id=? "
+            "AND worker_spec_version=? AND task_category=? "
+            "AND scoring_policy_id=? AND scoring_policy_version=? "
+            "AND metrics_spec_version=? AND metrics_watermark=?",
+            (
+                snapshot.worker_spec_id,
+                snapshot.worker_spec_version,
+                snapshot.task_category,
+                snapshot.scoring_policy_id,
+                snapshot.scoring_policy_version,
+                snapshot.metrics_spec_version,
+                snapshot.metrics_watermark,
+            ),
+        ).fetchone()
+        if row is not None:
+            existing = self._snapshot_from_row(row)
+            if self._snapshot_payload(existing) != self._snapshot_payload(snapshot):
+                raise ImmutableRecordConflictError(
+                    "metrics snapshot key already exists with another payload"
+                )
+            return existing
+        _insert(
+            self.connection,
+            "worker_metrics_snapshots",
+            self._snapshot_values(snapshot),
+        )
+        return snapshot
+
+    def get_latest_snapshot(
+        self, spec_id: str, version: int, task_category: str
+    ) -> Optional[WorkerMetricsSnapshot]:
+        row = self.connection.execute(
+            "SELECT * FROM worker_metrics_snapshots WHERE worker_spec_id=? "
+            "AND worker_spec_version=? AND task_category=? "
+            "ORDER BY metrics_watermark DESC,evaluated_at DESC LIMIT 1",
+            (spec_id, version, task_category),
+        ).fetchone()
+        return None if row is None else self._snapshot_from_row(row)
+
+    def list_snapshots(
+        self, spec_id: str, version: int, task_category: str | None = None
+    ) -> list[WorkerMetricsSnapshot]:
+        parameters: tuple[Any, ...] = (spec_id, version)
+        category_filter = ""
+        if task_category is not None:
+            category_filter = " AND task_category=?"
+            parameters += (task_category,)
+        rows = self.connection.execute(
+            "SELECT * FROM worker_metrics_snapshots WHERE worker_spec_id=? "
+            "AND worker_spec_version=?" + category_filter
+            + " ORDER BY metrics_watermark,evaluated_at,id",
+            parameters,
+        ).fetchall()
+        return [self._snapshot_from_row(row) for row in rows]
 
 
 class SQLiteApprovalRepository:

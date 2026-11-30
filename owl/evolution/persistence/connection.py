@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 MIGRATIONS_DIR = Path(__file__).with_name("migrations")
-LATEST_SCHEMA_VERSION = 1
+LATEST_SCHEMA_VERSION = 2
 _migration_lock = threading.Lock()
 
 
