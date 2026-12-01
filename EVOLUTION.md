@@ -138,13 +138,16 @@ Top-K 是程序级约束，不是 prompt 建议：`AssignmentScope`（contextvar
 git clone https://github.com/wwddyy1231/owl-evolution.git
 cd owl-evolution
 uv sync --python 3.12        # 或 pip install -e .
+python examples/evolution_quickstart.py
 python -m pytest tests/evolution -q
 ```
+
+`examples/evolution_quickstart.py` 不需要 LLM 或 API Key：它建库、提交一个包含 Run 投影 / Task 投影 / 事件 / checkpoint / receipt 的原子命令，再重放同一命令验证幂等，最后重开数据库确认投影落盘。
 
 > 运行时依赖：Python 3.10–3.12、`camel-ai[owl]==0.2.84`、Pydantic v2、SQLite（标准库）。
 > 数据库默认位于 `.owl-evolution/evolution.db`，首次连接自动执行迁移。
 
-当前对外入口是**程序化 API**（`DurableWorkforce`、`RecoveryService`、`WorkerRegistry`、`CandidateSelector`、`AtomicAssignmentDispatcher`、`AdaptiveWorkforceService`）；测试用例即最完整的使用示例。CLI 与 Gradio 控制台（roadmap T12–T13）尚未接入。
+当前对外入口是**程序化 API**（`DurableWorkforce`、`RecoveryService`、`WorkerRegistry`、`CandidateSelector`、`AtomicAssignmentDispatcher`、`AdaptiveWorkforceService`）；`tests/evolution/` 里的用例是各模块最完整的用法示例。CLI 与 Gradio 控制台（roadmap T12–T13）尚未接入。
 
 ## 5. 目录结构
 

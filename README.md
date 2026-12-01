@@ -1,773 +1,168 @@
-> **This repository adds OWL Evolution on top of OWL.**
-> Durable execution (CP1–CP5 checkpoints, crash recovery, tool ledger) and adaptive workforce
-> (hard-constraint filtering, versioned scoring, Top-K candidate scope) around CAMEL `0.2.84`.
-> New code: [`owl/evolution/`](owl/evolution) · Docs: [`docs/`](docs) · Tests: [`tests/evolution/`](tests/evolution).
-> **Start here → [EVOLUTION.md](EVOLUTION.md)**. The upstream OWL README follows below unchanged.
+# OWL Evolution
 
-<div align="center">
+**在 [OWL](https://github.com/camel-ai/owl) / [CAMEL-AI](https://github.com/camel-ai/camel) 之上构建的持久化执行与自适应协作控制面。**
 
-</div>
+让多智能体任务在进程崩溃后能恢复、每一步状态可审计、工具副作用不会在重试时重复发生；
+成员选择从“LLM 自由发挥”变成“硬约束 + 可解释评分 + Top-K 候选”。
 
-<h1 align="center">
-	🦉 OWL: Optimized Workforce Learning for General Multi-Agent Assistance in Real-World Task Automation
-</h1>
+![Python](https://img.shields.io/badge/python-3.10--3.12-3776AB)
+![CAMEL](https://img.shields.io/badge/camel--ai-0.2.84-FF6F00)
+![Tests](https://img.shields.io/badge/tests-256%20functions-2EA043)
+![License](https://img.shields.io/badge/license-Apache--2.0-1F4E79)
 
-<div align="center">
+> 上游 OWL 的原始 README 保留在 [README_owl.md](README_owl.md)；完整设计见 [EVOLUTION.md](EVOLUTION.md) 与 [`docs/`](docs)。
 
-[![Documentation][docs-image]][docs-url]
-[![Discord][discord-image]][discord-url]
-[![X][x-image]][x-url]
-[![Reddit][reddit-image]][reddit-url]
-[![Wechat][wechat-image]][wechat-url]
-[![Wechat][owl-image]][owl-url]
-[![Hugging Face][huggingface-image]][huggingface-url]
-[![Star][star-image]][star-url]
-[![Package License][package-license-image]][package-license-url]
-[![Citation](https://img.shields.io/badge/Citation-arXiv%3A2505.23885-purple)](https://arxiv.org/abs/2505.23885)
+---
 
-</div>
+## 为什么需要这一层
 
-<hr>
+OWL 把 Agent 装配、工具包和 UI 做得很薄，真正的调度能力来自 CAMEL 的 `Workforce`。但 `Workforce` 是**进程内**调度器：
 
-<div align="center">
-<h4 align="center">
+- 任务队列、依赖图、assignee、并发计数、快照全部在 Python 内存里，进程退出即丢失；
+- 工具调用直接执行 callable，没有幂等键、调用账本和副作用对账；
+- 成员选择只依赖 Coordinator 对 worker description 的语义判断，没有权限、容量、预算和历史表现的确定性约束；
+- `AllTasksCompletedEvent` 只说明“调度器认为都跑完了”，不构成验收证据。
 
-[中文阅读](https://github.com/camel-ai/owl/tree/main/README_zh.md) |
-[Community](https://github.com/camel-ai/owl#community) |
-[Installation](#️-installation) |
-[Examples](https://github.com/camel-ai/owl/tree/main/owl) |
-[Paper](https://arxiv.org/abs/2505.23885) |
-[Citation](https://github.com/camel-ai/owl#citation) |
-[Contributing](https://github.com/camel-ai/owl/graphs/contributors) |
-[CAMEL-AI](https://www.camel-ai.org/) |
+这一层不 fork 内核，只在**外围**补齐执行真相：持久化状态机、安全检查点、崩溃恢复、工具账本、可解释选员。
 
-</h4>
+## 三个能力
 
-<div align="center" style="background-color: #f0f7ff; padding: 10px; border-radius: 5px; margin: 15px 0;">
-  <h3 style="color: #1e88e5; margin: 0;">
-    🏆 OWL achieves <span style="color: #d81b60; font-weight: bold; font-size: 1.2em;">69.09</span> average score on GAIA benchmark and ranks <span style="color: #d81b60; font-weight: bold; font-size: 1.2em;">🏅️ #1</span> among open-source frameworks! 🏆
-  </h3>
-</div>
+| 能力 | 做法 | 结果 |
+|---|---|---|
+| **Durable execution** | 五类安全检查点 + 单事务原子提交 + 租约与心跳 | 崩溃后从安全点继续，不重复已确认的工作 |
+| **可控工具副作用** | canonical JSON 幂等键 + 三档策略 + 四类 reconciler | 不确定的副作用停在审批，而不是盲目重试 |
+| **自适应组队** | 硬约束过滤 + 版本化评分 + Top-K 候选域 | 每次分配可解释，LLM 无法越界选人 |
 
-<div align="center">
+## 架构
 
-🦉 OWL is a cutting-edge framework for multi-agent collaboration that pushes the boundaries of task automation, built on top of the [CAMEL-AI Framework](https://github.com/camel-ai/camel).
+```mermaid
+flowchart TB
+    subgraph EXEC["执行面 · CAMEL / OWL"]
+        A[ChatAgent] --- B[Task / Workforce]
+        B --- C[TaskChannel]
+    end
+    subgraph CTRL["控制面 · owl/evolution"]
+        D[domain<br/>7 类状态机]
+        E[persistence<br/>原子提交 / UoW]
+        F[camel_adapter<br/>callback · CP1–CP5 · 恢复]
+        G[tools<br/>账本 · reconciler · 沙箱]
+        H[registry + assignment<br/>评分 · Top-K 候选域]
+    end
+    B -- "WorkforceCallback → 不可变 Fact" --> F
+    F -- "TransitionCommand" --> E
+    E --> D
+    G -- "tool ledger" --> E
+    H -- "candidate scope / 授权" --> B
+    E --> DB[(SQLite<br/>WAL · 34 张表)]
+```
 
-Our vision is to revolutionize how AI agents collaborate to solve real-world tasks. By leveraging dynamic agent interactions, OWL enables more natural, efficient, and robust task automation across diverse domains.
+设计约束：
 
-If you find this repo useful, please consider citing our work ([citation](#-cite)).
-</div>
+1. **不 fork 内核**：不改 CAMEL 安装包，数据库模型也不渗进 CAMEL，适配层只做双向映射。
+2. **不序列化运行对象**：`Workforce`/`ChatAgent`/model client/event loop 无法可靠反序列化，恢复时按 `WorkerSpec` **重建**。
+3. **只在安全点恢复**：不做 token 级恢复，任何“执行到一半”的中间态都显式建模为 `UNKNOWN`。
+4. **控制面持有真相**：Workforce 的内存是执行缓存，数据库投影才是系统记录。
 
-![](./assets/owl_architecture.png)
+## 快速开始
 
-<br>
-
-</div>
-
-<!-- # Key Features -->
-
-# 📋 Table of Contents
-
-- [📋 Table of Contents](#-table-of-contents)
-- [🔥 News](#-news)
-- [🎬 Demo Video](#-demo-video)
-- [✨️ Core Features](#️-core-features)
-- [🛠️ Installation](#️-installation)
-  - [**Prerequisites**](#prerequisites)
-    - [Install Python](#install-python)
-  - [**Installation Options**](#installation-options)
-    - [Option 1: Using uv (Recommended)](#option-1-using-uv-recommended)
-    - [Option 2: Using venv and pip](#option-2-using-venv-and-pip)
-    - [Option 3: Using conda](#option-3-using-conda)
-    - [Option 4: Using Docker](#option-4-using-docker)
-      - [**Using Pre-built Image (Recommended)**](#using-pre-built-image-recommended)
-      - [**Building Image Locally**](#building-image-locally)
-      - [**Using Convenience Scripts**](#using-convenience-scripts)
-  - [**Setup Environment Variables**](#setup-environment-variables)
-    - [Setting Environment Variables Directly](#setting-environment-variables-directly)
-    - [Alternative: Using a `.env` File](#alternative-using-a-env-file)
-    - [**MCP Desktop Commander Setup**](#mcp-desktop-commander-setup)
-- [🚀 Quick Start](#-quick-start)
-  - [Basic Usage](#basic-usage)
-  - [Running with Different Models](#running-with-different-models)
-    - [Model Requirements](#model-requirements)
-      - [Supported Models](#supported-models)
-    - [Example Tasks](#example-tasks)
-- [🧰 Toolkits and Capabilities](#-toolkits-and-capabilities)
-  - [Model Context Protocol (MCP)](#model-context-protocol-mcp)
-    - [**Install Node.js**](#install-nodejs)
-    - [Windows](#windows)
-    - [Linux](#linux)
-    - [Mac](#mac)
-    - [**Install Playwright MCP Service**](#install-playwright-mcp-service)
-  - [Available Toolkits](#available-toolkits)
-  - [Available Toolkits](#available-toolkits-1)
-    - [Multimodal Toolkits (Require multimodal model capabilities)](#multimodal-toolkits-require-multimodal-model-capabilities)
-    - [Text-Based Toolkits](#text-based-toolkits)
-  - [Customizing Your Configuration](#customizing-your-configuration)
-- [🌐 Web Interface](#-web-interface)
-  - [Starting the Web UI](#starting-the-web-ui)
-  - [Features](#features)
-- [🧪 Experiments](#-experiments)
-- [📄 License](#-license)
-- [🤝 Contributing](#-contributing)
-- [🔥 Community](#-community)
-- [❓ FAQ](#-faq)
-  - [General Questions](#general-questions)
-  - [Experiment Questions](#experiment-questions)
-- [📚 Exploring CAMEL Dependency](#-exploring-camel-dependency)
-  - [Accessing CAMEL Source Code](#accessing-camel-source-code)
-- [🖊️ Cite](#️-cite)
-- [⭐ Star History](#-star-history)
-
-# 🔥 News
-
-<div align="center" style="background-color: #e8f5e9; padding: 15px; border-radius: 10px; border: 2px solid #4caf50; margin: 20px 0;">
-  <h3 style="color: #2e7d32; margin: 0; font-size: 1.3em;">
-    🧩 <b>NEW: COMMUNITY AGENT CHALLENGES!</b> 🧩
-  </h3>
-  <p style="font-size: 1.1em; margin: 10px 0;">
-    Showcase your creativity by designing unique challenges for AI agents! <br>
-    Join our community and see your innovative ideas tackled by cutting-edge AI.
-  </p>
-  <p>
-    <a href="https://github.com/camel-ai/owl/blob/main/community_challenges.md" style="background-color: #2e7d32; color: white; padding: 8px 15px; text-decoration: none; border-radius: 5px; font-weight: bold;">View & Submit Challenges</a>
-  </p>
-</div>
-
-<!-- <div style="background-color: #e3f2fd; padding: 12px; border-radius: 8px; border-left: 4px solid #1e88e5; margin: 10px 0;">
-  <h4 style="color: #1e88e5; margin: 0 0 8px 0;">
-    🎉 Latest Major Update - March 15, 2025
-  </h4>
-  <p style="margin: 0;">
-    <b>Significant Improvements:</b>
-    <ul style="margin: 5px 0 0 0; padding-left: 20px;">
-      <li>Restructured web-based UI architecture for enhanced stability 🏗️</li>
-      <li>Optimized OWL Agent execution mechanisms for better performance 🚀</li>
-    </ul>
-    <i>Try it now and experience the improved performance in your automation tasks!</i>
-  </p>
-</div> -->
-
-- **[2025.09.22]**: Exicited to announce that OWL has been accepted by NeurIPS 2025!🚀 Check the latest paper [here](https://arxiv.org/abs/2505.23885).
-- **[2025.07.21]**: We open-sourced the training dataset and model checkpoints of OWL project. Training code coming soon. [huggingface link](https://huggingface.co/collections/camel-ai/optimized-workforce-learning-682ef4ab498befb9426e6e27).
-- **[2025.05.27]**: We released the technical report of OWL, including more details on the workforce (framework) and optimized workforce learning (training methodology). [paper](https://arxiv.org/abs/2505.23885).
-- **[2025.05.18]**: We open-sourced an initial version for replicating workforce experiment on GAIA [here](https://github.com/camel-ai/owl/tree/gaia69).
-- **[2025.04.18]**: We uploaded OWL's new GAIA benchmark score of **69.09%**, ranking #1 among open-source frameworks. Check the technical report [here](https://hypnotic-mind-6bd.notion.site/OWL-Optimized-Workforce-Learning-for-General-Multi-Agent-Assistance-in-Real-World-Task-Automation-1d4004aeb21380158749c7f84b20643f).
-- **[2025.03.27]**: Integrate SearxNGToolkit performing web searches using SearxNG search engine.
-- **[2025.03.26]**: Enhanced Browser Toolkit with multi-browser support for "chrome", "msedge", and "chromium" channels.
-- **[2025.03.25]**: Supported Gemini 2.5 Pro, added example run code
-- **[2025.03.21]**: Integrated OpenRouter model platform, fix bug with Gemini tool calling.
-- **[2025.03.20]**: Accept header in MCP Toolkit, support automatic playwright installation.
-- **[2025.03.16]**: Support Bing search, Baidu search.
-- **[2025.03.12]**: Added Bocha search in SearchToolkit, integrated Volcano Engine model platform, and enhanced Azure and OpenAI Compatible models with structured output and tool calling.
-- **[2025.03.11]**: We added MCPToolkit, FileWriteToolkit, and TerminalToolkit to enhance OWL agents with MCP tool calling, file writing capabilities, and terminal command execution.
-- **[2025.03.09]**: We added a web-based user interface that makes it easier to interact with the system.
-- **[2025.03.07]**: We open-sourced the codebase of the 🦉 OWL project.
-- **[2025.03.03]**: OWL achieved the #1 position among open-source frameworks on the GAIA benchmark with a score of 58.18.
-
-# 🎬 Demo Video
-
-https://github.com/user-attachments/assets/2a2a825d-39ea-45c5-9ba1-f9d58efbc372
-
-https://private-user-images.githubusercontent.com/55657767/420212194-e813fc05-136a-485f-8df3-f10d9b4e63ec.mp4
-
-This video demonstrates how to install OWL locally and showcases its capabilities as a cutting-edge framework for multi-agent collaboration: https://www.youtube.com/watch?v=8XlqVyAZOr8
-
-# ✨️ Core Features
-
-- **Online Search**: Support for multiple search engines (including Wikipedia, Google, DuckDuckGo, Baidu, Bocha, etc.) for real-time information retrieval and knowledge acquisition.
-- **Multimodal Processing**: Support for handling internet or local videos, images, and audio data.
-- **Browser Automation**: Utilize the Playwright framework for simulating browser interactions, including scrolling, clicking, input handling, downloading, navigation, and more.
-- **Document Parsing**: Extract content from Word, Excel, PDF, and PowerPoint files, converting them into text or Markdown format.
-- **Code Execution**: Write and execute Python code using interpreter.
-- **Built-in Toolkits**: Access to a comprehensive set of built-in toolkits including:
-  - **Model Context Protocol (MCP)**: A universal protocol layer that standardizes AI model interactions with various tools and data sources
-  - **Core Toolkits**: ArxivToolkit, AudioAnalysisToolkit, CodeExecutionToolkit, DalleToolkit, DataCommonsToolkit, ExcelToolkit, GitHubToolkit, GoogleMapsToolkit, GoogleScholarToolkit, ImageAnalysisToolkit, MathToolkit, NetworkXToolkit, NotionToolkit, OpenAPIToolkit, RedditToolkit, SearchToolkit, SemanticScholarToolkit, SymPyToolkit, VideoAnalysisToolkit, WeatherToolkit, BrowserToolkit, and many more for specialized tasks
-
-# 🛠️ Installation
-
-## **Prerequisites**
-
-### Install Python
-
-Before installing OWL, ensure you have Python installed (version 3.10, 3.11, or 3.12 is supported):
-
-> **Note for GAIA Benchmark Users**: When running the GAIA benchmark evaluation, please use the `gaia58.18` branch which includes a customized version of the CAMEL framework in the `owl/camel` directory. This version contains enhanced toolkits with improved stability specifically optimized for the GAIA benchmark compared to the standard CAMEL installation.
+不需要 LLM，也不需要 API Key——下面的示例只跑控制面本身（建库 → 原子提交 → 命令重放 → 重开库读取）：
 
 ```bash
-# Check if Python is installed
-python --version
-
-# If not installed, download and install from https://www.python.org/downloads/
-# For macOS users with Homebrew:
-brew install python@3.10
-
-# For Ubuntu/Debian:
-sudo apt update
-sudo apt install python3.10 python3.10-venv python3-pip
+git clone https://github.com/wwddyy1231/owl-evolution.git
+cd owl-evolution
+uv sync --python 3.12          # 或 pip install -e .
+python examples/evolution_quickstart.py
 ```
 
-## **Installation Options**
+实际输出：
 
-OWL supports multiple installation methods to fit your workflow preferences.
+```text
+database   : .owl-evolution\quickstart.db
+schema     : v5
+committed  : run_v=1 event=77035bb9 checkpoint=911d0708
+replayed   : already_applied=True (same payload hash)
+rows       : {'runs': 1, 'durable_tasks': 1, 'execution_events': 1, 'checkpoints': 1, 'command_receipts': 1}
+after reopen: task=READY failure_count=0
+```
 
-### Option 1: Using uv (Recommended)
+这一个提交里同时写入了 Run 投影、Task 投影、事件、checkpoint 和 command receipt；重复提交同一命令返回 `already_applied`，不会产生第二条事件。
+
+跑测试（需要额外安装 `pytest`）：
 
 ```bash
-# Clone github repo
-git clone https://github.com/camel-ai/owl.git
-
-# Change directory into project directory
-cd owl
-
-# Install uv if you don't have it already
-pip install uv
-
-# Create a virtual environment and install dependencies
-uv venv .venv --python=3.10
-
-# Activate the virtual environment
-# For macOS/Linux
-source .venv/bin/activate
-# For Windows
-.venv\Scripts\activate
-
-# Install CAMEL with all dependencies
-uv pip install -e .
+pip install pytest pytest-timeout
+python -m pytest tests/evolution -q
 ```
 
-### Option 2: Using venv and pip
+## 和上游的关系
 
-```bash
-# Clone github repo
-git clone https://github.com/camel-ai/owl.git
+| | 上游 OWL / CAMEL | 本仓库 |
+|---|---|---|
+| 任务状态 | 内存中的 pending / completed / assignees | SQLite 投影 + append-only 事件 + checkpoint |
+| 崩溃恢复 | 仅内存快照，进程退出即失效 | 租约 + 心跳 + UNKNOWN 分级 + 工具对账 |
+| 工具调用 | 直接执行 callable | 幂等键 + 调用账本 + reconciler + 受控执行器 |
+| 成员选择 | Coordinator 语义判断 | 硬过滤 → 版本化评分 → Top-K 候选域 |
+| 代码改动方式 | — | 不改内核：callback、受保护 hook、工具包装器 |
 
-# Change directory into project directory
-cd owl
+## 落库了什么
 
-# Create a virtual environment
-# For Python 3.10 (also works with 3.11, 3.12)
-python3.10 -m venv .venv
+五类安全检查点（另有 `MANUAL_PAUSE` / `APPROVAL_WAIT` / `RUN_TERMINAL`）：
 
-# Activate the virtual environment
-# For macOS/Linux
-source .venv/bin/activate
-# For Windows
-.venv\Scripts\activate
+| 检查点 | 触发位置 | 落库内容 |
+|---|---|---|
+| `DECOMPOSITION_COMMITTED` | 任务分解完成后 | 任务图、依赖边、child 初态、DAG 校验 |
+| `BEFORE_DISPATCH` | 任务投递前 | assignee、新 attempt、候选与评分决策 |
+| `WORKER_RESULT_RECORDED` | worker 返回 channel **之前** | 原始结果 + hash、attempt 终态、工具汇总、artifacts |
+| `RECOVERY_APPLIED` | 恢复策略应用后 | 策略、新任务图 / 成员 / attempt |
+| `COMPOSITION_COMMITTED` | 父任务 compose 后 | child result hash 列表、父结果 |
 
-# Install from requirements.txt
-pip install -r requirements.txt --use-pep517
+| 指标 | 数值 |
+|---|---|
+| 控制面代码 | 13,390 行 / 55 个模块（`owl/evolution/`） |
+| 测试 | 18 个模块 / 256 个测试函数 / 7,687 行 |
+| 数据库 | 5 个 migration / 34 张表 / 11 个索引 |
+| 状态机 | 7 类实体（Run/Task/Attempt/Tool/Approval/Worker/RegistryWorker） |
+| 恢复策略覆盖 | retry / replan / reassign / decompose / create_worker 全链路契约测试 |
+
+## 目录结构
+
+```text
+owl/evolution/
+├─ domain/          # 枚举、领域模型、状态机与完成判定
+├─ persistence/     # SQLite 连接、UoW、原子提交、repository、migrations 001–005
+├─ camel_adapter/   # callback → fact → checkpoint → 重建（workforce/worker/recovery）
+├─ tools/           # 幂等键、账本、reconciler、受控执行器
+├─ registry/        # WorkerSpec 版本化、容量预留、drain、指标
+├─ assignment/      # 候选集、授权 TTL、guard、原子派发
+├─ adaptive/        # 需求分析、组队规划
+└─ metrics/         # 采集、聚合、评分、快照
+examples/evolution_quickstart.py
+tests/evolution/    # 17 个单元模块 + 1 个集成模块
+docs/               # 源码审计、总体设计、持久化、数据库、路线图、设计评审
 ```
 
-### Option 3: Using conda
-
-```bash
-# Clone github repo
-git clone https://github.com/camel-ai/owl.git
-
-# Change directory into project directory
-cd owl
-
-# Create a conda environment
-conda create -n owl python=3.10
-
-# Activate the conda environment
-conda activate owl
-
-# Option 1: Install as a package (recommended)
-pip install -e .
-
-# Option 2: Install from requirements.txt
-pip install -r requirements.txt --use-pep517
-```
-
-### Option 4: Using Docker
-
-#### **Using Pre-built Image (Recommended)**
-
-```bash
-# This option downloads a ready-to-use image from Docker Hub
-# Fastest and recommended for most users
-docker compose up -d
-
-# Run OWL inside the container
-docker compose exec owl bash
-cd .. && source .venv/bin/activate
-playwright install-deps
-xvfb-python examples/run.py
-```
-
-#### **Building Image Locally**
-
-```bash
-# For users who need to customize the Docker image or cannot access Docker Hub:
-# 1. Open docker-compose.yml
-# 2. Comment out the "image: mugglejinx/owl:latest" line
-# 3. Uncomment the "build:" section and its nested properties
-# 4. Then run:
-docker compose up -d --build
-
-# Run OWL inside the container
-docker compose exec owl bash
-cd .. && source .venv/bin/activate
-playwright install-deps
-xvfb-python examples/run.py
-```
-
-#### **Using Convenience Scripts**
-
-```bash
-# Navigate to container directory
-cd .container
-
-# Make the script executable and build the Docker image
-chmod +x build_docker.sh
-./build_docker.sh
-
-# Run OWL with your question
-./run_in_docker.sh "your question"
-```
-
-## **Setup Environment Variables**
-
-OWL requires various API keys to interact with different services.
-
-### Setting Environment Variables Directly
-
-You can set environment variables directly in your terminal:
-
-- **macOS/Linux (Bash/Zsh)**:
-
-  ```bash
-  export OPENAI_API_KEY="your-openai-api-key-here"
-  # Add other required API keys as needed
-  ```
-
-- **Windows (Command Prompt)**:
-
-  ```batch
-  set OPENAI_API_KEY=your-openai-api-key-here
-  ```
-
-- **Windows (PowerShell)**:
-  ```powershell
-  $env:OPENAI_API_KEY = "your-openai-api-key-here"
-  ```
-
-> **Note**: Environment variables set directly in the terminal will only persist for the current session.
-
-### Alternative: Using a `.env` File
-
-If you prefer using a `.env` file instead, you can:
-
-1. **Copy and Rename the Template**:
-
-   ```bash
-   # For macOS/Linux
-   cd owl
-   cp .env_template .env
-
-   # For Windows
-   cd owl
-   copy .env_template .env
-   ```
-
-   Alternatively, you can manually create a new file named `.env` in the owl directory and copy the contents from `.env_template`.
-
-2. **Configure Your API Keys**:
-   Open the `.env` file in your preferred text editor and insert your API keys in the corresponding fields.
-
-> **Note**: For the minimal example (`examples/run_mini.py`), you only need to configure the LLM API key (e.g., `OPENAI_API_KEY`).
-
-### **MCP Desktop Commander Setup**
-
-If using MCP Desktop Commander within Docker, run:
-
-```bash
-npx -y @wonderwhy-er/desktop-commander setup --force-file-protocol
-```
-
-For more detailed Docker usage instructions, including cross-platform support, optimized configurations, and troubleshooting, please refer to [DOCKER_README.md](.container/DOCKER_README_en.md).
-
-# 🚀 Quick Start
-
-## Basic Usage
-
-After installation and setting up your environment variables, you can start using OWL right away:
-
-```bash
-python examples/run.py
-```
-
-## Running with Different Models
-
-### Model Requirements
-
-- **Tool Calling**: OWL requires models with robust tool calling capabilities to interact with various toolkits. Models must be able to understand tool descriptions, generate appropriate tool calls, and process tool outputs.
-
-- **Multimodal Understanding**: For tasks involving web interaction, image analysis, or video processing, models with multimodal capabilities are required to interpret visual content and context.
-
-#### Supported Models
-
-For information on configuring AI models, please refer to our [CAMEL models documentation](https://docs.camel-ai.org/key_modules/models.html#supported-model-platforms-in-camel).
-
-> **Note**: For optimal performance, we strongly recommend using OpenAI models (GPT-4 or later versions). Our experiments show that other models may result in significantly lower performance on complex tasks and benchmarks, especially those requiring advanced multi-modal understanding and tool use.
-
-OWL supports various LLM backends, though capabilities may vary depending on the model's tool calling and multimodal abilities. You can use the following scripts to run with different models:
-
-```bash
-# Run with Claude model
-python examples/run_claude.py
-
-# Run with Qwen model
-python examples/run_qwen_zh.py
-
-# Run with Deepseek model
-python examples/run_deepseek_zh.py
-
-# Run with other OpenAI-compatible models
-python examples/run_openai_compatible_model.py
-
-# Run with Gemini model
-python examples/run_gemini.py
-
-# Run with Azure OpenAI
-python examples/run_azure_openai.py
-
-# Run with Ollama
-python examples/run_ollama.py
-```
-
-For a simpler version that only requires an LLM API key, you can try our minimal example:
-
-```bash
-python examples/run_mini.py
-```
-
-You can run OWL agent with your own task by modifying the `examples/run.py` script:
-
-```python
-# Define your own task
-task = "Task description here."
-
-society = construct_society(question)
-answer, chat_history, token_count = run_society(society)
-
-print(f"\033[94mAnswer: {answer}\033[0m")
-```
-
-For uploading files, simply provide the file path along with your question:
-
-```python
-# Task with a local file (e.g., file path: `tmp/example.docx`)
-task = "What is in the given DOCX file? Here is the file path: tmp/example.docx"
-
-society = construct_society(question)
-answer, chat_history, token_count = run_society(society)
-print(f"\033[94mAnswer: {answer}\033[0m")
-```
-
-OWL will then automatically invoke document-related tools to process the file and extract the answer.
-
-### Example Tasks
-
-Here are some tasks you can try with OWL:
-
-- "Find the latest stock price for Apple Inc."
-- "Analyze the sentiment of recent tweets about climate change"
-- "Help me debug this Python code: [your code here]"
-- "Summarize the main points from this research paper: [paper URL]"
-- "Create a data visualization for this dataset: [dataset path]"
-
-# 🧰 Toolkits and Capabilities
-
-## Model Context Protocol (MCP)
-
-OWL's MCP integration provides a standardized way for AI models to interact with various tools and data sources:
-
-Before using MCP, you need to install Node.js first.
-
-### **Install Node.js**
-
-### Windows
-
-Download the official installer: [Node.js](https://nodejs.org/en).
-
-Check "Add to PATH" option during installation.
-
-### Linux
-
-```bash
-sudo apt update
-sudo apt install nodejs npm -y
-```
-
-### Mac
-
-```bash
-brew install node
-```
-
-### **Install Playwright MCP Service**
-
-```bash
-npm install -g @executeautomation/playwright-mcp-server
-npx playwright install-deps
-```
-
-Try our comprehensive MCP examples:
-
-- `examples/run_mcp.py` - Basic MCP functionality demonstration (local call, requires dependencies)
-- `examples/run_mcp_sse.py` - Example using the SSE protocol (Use remote services, no dependencies)
-
-## Available Toolkits
-
-> **Important**: Effective use of toolkits requires models with strong tool calling capabilities. For multimodal toolkits (Web, Image, Video), models must also have multimodal understanding abilities.
-
-OWL supports various toolkits that can be customized by modifying the `tools` list in your script:
-
-```python
-# Configure toolkits
-tools = [
-    *BrowserToolkit(headless=False).get_tools(),  # Browser automation
-    *VideoAnalysisToolkit(model=models["video"]).get_tools(),
-    *AudioAnalysisToolkit().get_tools(),  # Requires OpenAI Key
-    *CodeExecutionToolkit(sandbox="subprocess").get_tools(),
-    *ImageAnalysisToolkit(model=models["image"]).get_tools(),
-    SearchToolkit().search_duckduckgo,
-    SearchToolkit().search_google,  # Comment out if unavailable
-    SearchToolkit().search_wiki,
-    SearchToolkit().search_bocha,
-    SearchToolkit().search_baidu,
-    *ExcelToolkit().get_tools(),
-    *DocumentProcessingToolkit(model=models["document"]).get_tools(),
-    *FileWriteToolkit(output_dir="./").get_tools(),
-]
-```
-
-## Available Toolkits
-
-Key toolkits include:
-
-### Multimodal Toolkits (Require multimodal model capabilities)
-
-- **BrowserToolkit**: Browser automation for web interaction and navigation
-- **VideoAnalysisToolkit**: Video processing and content analysis
-- **ImageAnalysisToolkit**: Image analysis and interpretation
-
-### Text-Based Toolkits
-
-- **AudioAnalysisToolkit**: Audio processing (requires OpenAI API)
-- **CodeExecutionToolkit**: Python code execution and evaluation
-- **SearchToolkit**: Web searches (Google, DuckDuckGo, Wikipedia)
-- **DocumentProcessingToolkit**: Document parsing (PDF, DOCX, etc.)
-
-Additional specialized toolkits: ArxivToolkit, GitHubToolkit, GoogleMapsToolkit, MathToolkit, NetworkXToolkit, NotionToolkit, RedditToolkit, WeatherToolkit, and more. For a complete list, see the [CAMEL toolkits documentation](https://docs.camel-ai.org/key_modules/tools).
-
-## Customizing Your Configuration
-
-To customize available tools:
-
-```python
-# 1. Import toolkits
-from camel.toolkits import BrowserToolkit, SearchToolkit, CodeExecutionToolkit
-
-# 2. Configure tools list
-tools = [
-    *BrowserToolkit(headless=True).get_tools(),
-    SearchToolkit().search_wiki,
-    *CodeExecutionToolkit(sandbox="subprocess").get_tools(),
-]
-
-# 3. Pass to assistant agent
-assistant_agent_kwargs = {"model": models["assistant"], "tools": tools}
-```
-
-Selecting only necessary toolkits optimizes performance and reduces resource usage.
-
-# 🌐 Web Interface
-
-<div align="center" style="background-color: #f0f7ff; padding: 15px; border-radius: 10px; border: 2px solid #1e88e5; margin: 20px 0;">
-  <h3 style="color: #1e88e5; margin: 0;">
-    🚀 Enhanced Web Interface Now Available!
-  </h3>
-  <p style="margin: 10px 0;">
-    Experience improved system stability and optimized performance with our latest update.
-    Start exploring the power of OWL through our user-friendly interface!
-  </p>
-</div>
-
-## Starting the Web UI
-
-```bash
-# Start the Chinese version
-python owl/webapp_zh.py
-
-# Start the English version
-python owl/webapp.py
-
-# Start the Japanese version
-python owl/webapp_jp.py
-```
-
-### Windows: isolated Web UI environment
-
-To keep an existing project environment unchanged, create a separate environment for the Web UI and install its pinned dependencies:
-
-```powershell
-$env:UV_PROJECT_ENVIRONMENT = Join-Path $env:LOCALAPPDATA "owl-webui-venv"
-uv sync --project . --python 3.12 --locked
-$python = Join-Path $env:UV_PROJECT_ENVIRONMENT "Scripts\python.exe"
-& $python -m playwright install chromium
-& $python .\owl\webapp_zh.py
-```
-
-Install Chromium once to enable Crawl4AI webpage extraction. Configure the required model API keys in the UI before submitting agent tasks.
-
-## Features
-
-- **Easy Model Selection**: Choose between different models (OpenAI, Qwen, DeepSeek, etc.)
-- **Environment Variable Management**: Configure your API keys and other settings directly from the UI
-- **Interactive Chat Interface**: Communicate with OWL agents through a user-friendly interface
-- **Task History**: View the history and results of your interactions
-
-The web interface is built using Gradio and runs locally on your machine. No data is sent to external servers beyond what's required for the model API calls you configure.
-
-# 🧪 Experiments
-
-To reproduce OWL's GAIA benchmark score:
-
-We also provide an enhanced OWL in the `main` branch, so you can directly benefit from upgraded toolkits and increased stability even without switching branches. 
-For the original GAIA-specific performance, we recommend our `gaia69` branch.
-
-When running the benchmark evaluation:
-
-1. Switch to the `gaia69` branch:
-
-   ```bash
-   git checkout gaia69
-   ```
-
-2. Run the evaluation script:
-   ```bash
-   python run_gaia_workforce_claude.py
-   ```
-
-This will execute the same configuration that achieved our top-ranking performance on the GAIA benchmark.
-
-# 📄 License
-
-The source code is licensed under Apache 2.0.
-
-# 🤝 Contributing
-
-We welcome contributions from the community! Here's how you can help:
-
-1. Read our [Contribution Guidelines](https://github.com/camel-ai/camel/blob/master/CONTRIBUTING.md)
-2. Check [open issues](https://github.com/camel-ai/camel/issues) or create new ones
-3. Submit pull requests with your improvements
-
-**Current Issues Open for Contribution:**
-
-- [#1915](https://github.com/camel-ai/camel/issues/1915)
-- [#2190](https://github.com/camel-ai/camel/issues/2190)
-- [#2165](https://github.com/camel-ai/camel/issues/2165)
-- [#2121](https://github.com/camel-ai/camel/issues/2121)
-- [#1908](https://github.com/camel-ai/camel/issues/1908)
-- [#1538](https://github.com/camel-ai/camel/issues/1538)
-- [#1481](https://github.com/camel-ai/camel/issues/1481)
-
-To take on an issue, simply leave a comment stating your interest.
-
-# 🔥 Community
-
-Join us ([_Discord_](https://discord.camel-ai.org/) or [_WeChat_](https://ghli.org/camel/wechat.png)) in pushing the boundaries of finding the scaling laws of agents.
-
-Join us for further discussions!
-
-<!-- ![](./assets/community.png) -->
-<img src="./assets/community_code.jpeg" width="50%" />
-
-# ❓ FAQ
-
-## General Questions
-
-**Q: Why don't I see Chrome running locally after starting the example script?**
-
-A: If OWL determines that a task can be completed using non-browser tools (such as search or code execution), the browser will not be launched. The browser window will only appear when OWL determines that browser-based interaction is necessary.
-
-**Q: Which Python version should I use?**
-
-A: OWL supports Python 3.10, 3.11, and 3.12.
-
-**Q: How can I contribute to the project?**
-
-A: See our [Contributing](#-contributing) section for details on how to get involved. We welcome contributions of all kinds, from code improvements to documentation updates.
-
-## Experiment Questions
-
-**Q: Which CAMEL version should I use for replicate the role playing result?**
-
-A: We provide a modified version of CAMEL (owl/camel) in the gaia58.18 branch. Please make sure you use this CAMEL version for your experiments.
-
-**Q: Why are my experiment results lower than the reported numbers?**
-
-A: Since the GAIA benchmark evaluates LLM agents in a realistic world, it introduces a significant amount of randomness. Based on user feedback, one of the most common issues for replication is, for example, agents being blocked on certain webpages due to network reasons.
-We have uploaded a keywords matching script to help quickly filter out these errors [here](https://github.com/camel-ai/owl/blob/gaia58.18/owl/filter_failed_cases.py).
-You can also check this [technical report](https://hypnotic-mind-6bd.notion.site/OWL-Optimized-Workforce-Learning-for-General-Multi-Agent-Assistance-in-Real-World-Task-Automation-1d4004aeb21380158749c7f84b20643f?pvs=74) for more details when evaluating LLM agents in realistic open-world environments.
-
-# 📚 Exploring CAMEL Dependency
-
-OWL is built on top of the [CAMEL](https://github.com/camel-ai/camel) Framework, here's how you can explore the CAMEL source code and understand how it works with OWL:
-
-## Accessing CAMEL Source Code
-
-```bash
-# Clone the CAMEL repository
-git clone https://github.com/camel-ai/camel.git
-cd camel
-```
-
-# 🖊️ Cite
-
-If you find this repo useful, please cite:
-
-```
-@misc{hu2025owl,
-      title={OWL: Optimized Workforce Learning for General Multi-Agent Assistance in Real-World Task Automation},
-      author={Mengkang Hu and Yuhang Zhou and Wendong Fan and Yuzhou Nie and Bowei Xia and Tao Sun and Ziyu Ye and Zhaoxuan Jin and Yingru Li and Qiguang Chen and Zeyu Zhang and Yifeng Wang and Qianshuo Ye and Bernard Ghanem and Ping Luo and Guohao Li},
-      year={2025},
-      eprint={2505.23885},
-      archivePrefix={arXiv},
-      primaryClass={cs.AI},
-      url={https://arxiv.org/abs/2505.23885},
-}
-```
-
-# ⭐ Star History
-
-[![Star History Chart](https://api.star-history.com/svg?repos=camel-ai/owl&type=Date)](https://star-history.com/#camel-ai/owl&Date)
-
-[docs-image]: https://img.shields.io/badge/Documentation-EB3ECC
-[docs-url]: https://camel-ai.github.io/camel/index.html
-[star-image]: https://img.shields.io/github/stars/camel-ai/owl?label=stars&logo=github&color=brightgreen
-[star-url]: https://github.com/camel-ai/owl/stargazers
-[package-license-image]: https://img.shields.io/badge/License-Apache_2.0-blue.svg
-[package-license-url]: https://github.com/camel-ai/owl/blob/main/licenses/LICENSE
-[colab-url]: https://colab.research.google.com/drive/1AzP33O8rnMW__7ocWJhVBXjKziJXPtim?usp=sharing
-[colab-image]: https://colab.research.google.com/assets/colab-badge.svg
-[huggingface-url]: https://huggingface.co/camel-ai
-[huggingface-image]: https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-CAMEL--AI-ffc107?color=ffc107&logoColor=white
-[discord-url]: https://discord.camel-ai.org/
-[discord-image]: https://img.shields.io/discord/1082486657678311454?logo=discord&labelColor=%20%235462eb&logoColor=%20%23f5f5f5&color=%20%235462eb
-[wechat-url]: https://ghli.org/camel/wechat.png
-[wechat-image]: https://img.shields.io/badge/WeChat-CamelAIOrg-brightgreen?logo=wechat&logoColor=white
-[x-url]: https://x.com/CamelAIOrg
-[x-image]: https://img.shields.io/twitter/follow/CamelAIOrg?style=social
-[twitter-image]: https://img.shields.io/twitter/follow/CamelAIOrg?style=social&color=brightgreen&logo=twitter
-[reddit-url]: https://www.reddit.com/r/CamelAI/
-[reddit-image]: https://img.shields.io/reddit/subreddit-subscribers/CamelAI?style=plastic&logo=reddit&label=r%2FCAMEL&labelColor=white
-[ambassador-url]: https://www.camel-ai.org/community
-[owl-url]: ./assets/qr_code.jpg
-[owl-image]: https://img.shields.io/badge/WeChat-OWLProject-brightgreen?logo=wechat&logoColor=white
+## 非目标与已知限制
+
+- 不承诺任意第三方副作用的 exactly-once：统一 at-least-once + 幂等 + 对账 + 人工审批。
+- 不做 token 级恢复、跨机器迁移、分布式选主；单进程 + SQLite 单写者。
+- CAMEL 的受保护 hook 不是稳定公共 API：升级必须重跑契约测试，失败则拒绝升级，不提供“非 durable 降级运行”。
+- 动态建员的语义能力仍由 LLM 辅助判断；硬约束只保证安全边界，不保证质量最优。
+- 目前只提供程序化 API，CLI 与 Gradio 控制台（roadmap T12–T13）尚未接入。
+
+## 文档
+
+| 文档 | 内容 |
+|---|---|
+| [EVOLUTION.md](EVOLUTION.md) | 项目总览：机制、检查点、恢复流程、目录与测试 |
+| [docs/source-audit.md](docs/source-audit.md) | OWL / CAMEL v0.2.84 源码审计：能复用什么、缺什么 |
+| [docs/development-design.md](docs/development-design.md) | 总体架构、控制面 / 执行面边界 |
+| [docs/durable-execution-design.md](docs/durable-execution-design.md) | 状态机、安全检查点、UNKNOWN 分类、崩溃决策表 |
+| [docs/database-design.md](docs/database-design.md) | 表结构、事务边界、租约、checkpoint 一致性校验 |
+| [docs/adaptive-workforce-design.md](docs/adaptive-workforce-design.md) | WorkerSpec、硬过滤、评分公式、Top-K 强约束 |
+| [docs/implementation-roadmap.md](docs/implementation-roadmap.md) | T0–T13 落地顺序与验收标准 |
+| [docs/design-review-report.md](docs/design-review-report.md) | 设计评审：原子性、CP3 位置、Top-K 绕过、沙箱 |
+
+## 许可证与致谢
+
+基于 [OWL](https://github.com/camel-ai/owl) 与 [CAMEL-AI](https://github.com/camel-ai/camel)（均为 Apache-2.0）构建，沿用其许可证（见 [`LICENSE`](LICENSE)）与引用信息（见 [`CITATION.cff`](CITATION.cff)）。
+上游能力归原作者所有；`owl/evolution/` 为在其之上的二次开发。
