@@ -11,9 +11,39 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ========= Copyright 2023-2024 @ CAMEL-AI.org. All Rights Reserved. =========
+import os
+import tempfile
+import uuid
+
+# CAMEL 的代码解释器会通过 tempfile 创建临时脚本。某些 Windows 服务账号
+# 无权写入系统 TEMP，因此在导入 CAMEL 前固定到项目内的可写目录。
+RUNTIME_TEMP_DIR = os.path.join(os.path.dirname(__file__), ".runtime_tmp")
+os.makedirs(RUNTIME_TEMP_DIR, exist_ok=True)
+for _temp_name in ("TEMP", "TMP", "TMPDIR"):
+    os.environ[_temp_name] = RUNTIME_TEMP_DIR
+tempfile.tempdir = RUNTIME_TEMP_DIR
+
+
+def _workspace_mkdtemp(suffix=None, prefix=None, dir=None):
+    """Create inherited-ACL temp dirs; tempfile's 0700 dirs fail for this Windows service."""
+    base_dir = os.fspath(dir or RUNTIME_TEMP_DIR)
+    name_prefix = "tmp" if prefix is None else prefix
+    name_suffix = "" if suffix is None else suffix
+    for _ in range(100):
+        candidate = os.path.join(base_dir, f"{name_prefix}{uuid.uuid4().hex}{name_suffix}")
+        try:
+            os.mkdir(candidate)
+            return candidate
+        except FileExistsError:
+            continue
+    raise FileExistsError("无法创建唯一的运行临时目录")
+
+
+tempfile.mkdtemp = _workspace_mkdtemp
+
 # Import from the correct module path
 from utils import run_society
-import os
+import sys
 import gradio as gr
 import time
 import json
@@ -22,11 +52,21 @@ import datetime
 from typing import Tuple
 import importlib
 from dotenv import load_dotenv, set_key, find_dotenv, unset_key
+from camel.tasks.task import Task
 import threading
 import queue
 import re  # For regular expression operations
+from pathlib import Path
+
+from user_store import UserStore
 
 os.environ["PYTHONIOENCODING"] = "utf-8"
+for stream in (sys.stdout, sys.stderr):
+    if hasattr(stream, "reconfigure"):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 
 
 # 配置日志系统
@@ -78,6 +118,12 @@ LOG_QUEUE: queue.Queue = queue.Queue()  # 日志队列
 STOP_LOG_THREAD = threading.Event()
 CURRENT_PROCESS = None  # 用于跟踪当前运行的进程
 STOP_REQUESTED = threading.Event()  # 用于标记是否请求停止
+USER_STORE = UserStore(Path(__file__).resolve().parent / "data" / "owl_users.db")
+QUICK_PROMPTS = [
+    "打开百度搜索，总结一下 camel-ai 的 CAMEL 框架 GitHub Star、Fork 等数据，并生成图表。",
+    "使用 Python 生成一份包含 7 天模拟销售额的 CSV，计算总销售额和日均销售额，生成柱状图，并将脚本、CSV 和 PNG 保存到本地。",
+    "写一个 Hello World 的 Python 文件并保存到本地。",
+]
 
 
 # 日志读取和更新函数
@@ -243,20 +289,210 @@ def get_latest_logs(max_lines=100, queue_source=None):
 # Dictionary containing module descriptions
 MODULE_DESCRIPTIONS = {
     "run": "默认模式：使用OpenAI模型的默认的智能体协作模式，适合大多数任务。",
-    "run_mini": "使用使用OpenAI模型最小化配置处理任务",
-    "run_gemini": "使用 Gemini模型处理任务",
-    "run_claude": "使用 Claude模型处理任务",
-    "run_deepseek_zh": "使用eepseek模型处理中文任务",
-    "run_openai_compatible_model": "使用openai兼容模型处理任务",
-    "run_ollama": "使用本地ollama模型处理任务",
-    "run_qwen_mini_zh": "使用qwen模型最小化配置处理任务",
-    "run_qwen_zh": "使用qwen模型处理任务",
-    "run_azure_openai": "使用azure openai模型处理任务",
-    "run_groq": "使用groq模型处理任务",
-    "run_ppio": "使用ppio模型处理任务",
-    "run_together_ai": "使用together ai模型处理任务",
-    "run_novita_ai": "使用novita ai模型处理任务",
+    "run_qwen": "使用 Qwen 模型处理任务",
+    "run_deepseek": "使用 DeepSeek 模型处理任务",
+    "run_gemini": "使用 Gemini 模型处理任务",
+    "run_claude": "使用 Claude 模型处理任务",
+    "run_groq": "使用 Groq 模型处理任务",
+    "run_vllm": "使用本地 vLLM 服务处理任务",
 }
+
+MODULE_API_KEYS = {
+    "run": "OPENAI_API_KEY",
+    "run_qwen": "QWEN_API_KEY",
+    "run_deepseek": "DEEPSEEK_API_KEY",
+    "run_gemini": "GOOGLE_API_KEY",
+    "run_claude": "ANTHROPIC_API_KEY",
+    "run_groq": "GROQ_API_KEY",
+}
+
+
+def get_api_key_error(module_name: str) -> str | None:
+    """Return a user-facing error when the selected provider key is unusable."""
+    key_name = MODULE_API_KEYS.get(module_name)
+    if not key_name:
+        return None
+
+    value = os.getenv(key_name, "").strip().strip("'\"")
+    placeholder_markers = ("your_key", "your-key", "your_api_key", "xxx")
+    if not value or any(marker in value.lower() for marker in placeholder_markers):
+        return f"请先在“环境变量管理”中配置有效的 {key_name}，然后重新运行。"
+    return None
+
+
+def collect_workforce_token_usage(task) -> dict:
+    """Recursively aggregate token usage recorded on a Workforce task tree."""
+    totals = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    visited = set()
+
+    def visit(current_task):
+        if current_task is None:
+            return
+        task_id = getattr(current_task, "id", None)
+        identity = task_id or id(current_task)
+        if identity in visited:
+            return
+        visited.add(identity)
+
+        additional_info = getattr(current_task, "additional_info", None) or {}
+        usage = additional_info.get("token_usage") or {}
+        if isinstance(usage, int):
+            totals["total_tokens"] += usage
+        elif isinstance(usage, dict):
+            prompt = int(usage.get("prompt_tokens") or 0)
+            completion = int(usage.get("completion_tokens") or 0)
+            total = int(usage.get("total_tokens") or (prompt + completion))
+            totals["prompt_tokens"] += prompt
+            totals["completion_tokens"] += completion
+            totals["total_tokens"] += total
+
+        for subtask in getattr(current_task, "subtasks", None) or []:
+            visit(subtask)
+
+    visit(task)
+    return totals
+
+
+def format_workforce_token_usage(usage: dict) -> str:
+    """Format Workforce token usage without claiming unavailable detail."""
+    total = int(usage.get("total_tokens") or 0)
+    prompt = int(usage.get("prompt_tokens") or 0)
+    completion = int(usage.get("completion_tokens") or 0)
+    if total <= 0:
+        return "模型服务未返回令牌统计"
+    if prompt or completion:
+        return (
+            f"输入: {prompt:,} | 输出: {completion:,} | 总计: {total:,}"
+        )
+    return f"总计: {total:,} Tokens"
+
+
+def configure_workforce_timeouts(workforce) -> float:
+    """Apply execution limits and output language to all Workforce agents."""
+    try:
+        timeout = float(os.getenv("OWL_AGENT_STEP_TIMEOUT", "600"))
+    except ValueError:
+        timeout = 600.0
+    timeout = max(30.0, timeout)
+    try:
+        max_iteration = max(2, int(os.getenv("OWL_AGENT_MAX_ITERATION", "10")))
+    except ValueError:
+        max_iteration = 10
+    try:
+        max_retries = max(1, int(os.getenv("OWL_MAX_RETRIES", "2")))
+    except ValueError:
+        max_retries = 2
+
+    agents = [
+        getattr(workforce, "coordinator_agent", None),
+        getattr(workforce, "task_agent", None),
+        getattr(workforce, "new_worker_agent", None),
+    ]
+    for child in getattr(workforce, "_children", None) or []:
+        agents.append(getattr(child, "worker", None))
+
+    for agent in agents:
+        if agent is None:
+            continue
+        if hasattr(agent, "step_timeout"):
+            agent.step_timeout = timeout
+        if hasattr(agent, "max_iteration"):
+            agent.max_iteration = max_iteration
+        if hasattr(agent, "append_to_system_message"):
+            agent.append_to_system_message(
+                "所有面向用户的最终内容必须使用简体中文，产品名、型号、URL等专有名词可保留原文。"
+                "优先给出简洁结论；网络搜索最多尝试3组关键词，已有足够证据时立即停止调用工具。"
+            )
+
+    if hasattr(workforce, "task_timeout_seconds"):
+        workforce.task_timeout_seconds = max(
+            float(workforce.task_timeout_seconds or 0), timeout + 60.0
+        )
+    if hasattr(workforce, "graceful_shutdown_timeout"):
+        workforce.graceful_shutdown_timeout = 0
+    failure_config = getattr(workforce, "failure_handling_config", None)
+    if failure_config is not None:
+        failure_config.max_retries = max_retries
+        failure_config.enabled_strategies = []
+    logging.info(
+        "Workforce 执行限制: 单步超时=%.0f秒, 最大工具轮次=%d, 最大失败次数=%d",
+        timeout,
+        max_iteration,
+        max_retries,
+    )
+    return timeout
+
+
+def build_optimized_task_prompt(question: str) -> str:
+    """Add bounded research and Chinese-output requirements to a user task."""
+    return (
+        f"{question.strip()}\n\n"
+        "执行要求：\n"
+        "1. 最终答案必须使用简体中文，专有产品名、型号和URL可保留原文。\n"
+        "2. 优先使用已有可靠证据，最多尝试3组搜索关键词，避免重复搜索。\n"
+        "3. 无法直接访问目标网站时，使用可信搜索摘要或替代来源并注明，不要无限重试。\n"
+        "4. 最终只输出用户需要的结论，不要输出内部子任务编号或调度信息。"
+    )
+
+
+def clean_workforce_answer(answer: str) -> str:
+    """Remove Workforce internals and localize common structured labels."""
+    cleaned = re.sub(
+        r"---\s*Subtask\s+.*?\s+Result\s*---\s*",
+        "",
+        str(answer or ""),
+        flags=re.IGNORECASE | re.DOTALL,
+    ).strip()
+    cleaned = re.sub(r"\bProduct Name\s*:", "产品名称：", cleaned, flags=re.I)
+    cleaned = re.sub(r"\|\s*Price\s*:", "｜价格：", cleaned, flags=re.I)
+    # Present common result fields as a readable Markdown information block.
+    for label in (
+        "产品名称",
+        "价格",
+        "推荐理由",
+        "来源说明",
+        "信息来源",
+        "结论",
+    ):
+        cleaned = re.sub(
+            rf"\s*{label}\s*[：:]\s*",
+            f"\n\n**{label}：** ",
+            cleaned,
+            count=1,
+        )
+    cleaned = cleaned.replace("｜\n\n**价格：**", "\n\n**价格：**")
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned
+
+
+def find_workforce_failure(task) -> str | None:
+    """Return the first explicit failure found in a processed task tree."""
+    visited = set()
+    failure_markers = ("timeouterror", "timed out", "failed", "error:")
+
+    def visit(current_task):
+        if current_task is None:
+            return None
+        identity = getattr(current_task, "id", None) or id(current_task)
+        if identity in visited:
+            return None
+        visited.add(identity)
+
+        state = getattr(current_task, "state", None)
+        state_value = str(getattr(state, "value", state) or "").lower()
+        result = str(getattr(current_task, "result", "") or "")
+        if state_value == "failed" or any(
+            marker in result.lower() for marker in failure_markers
+        ):
+            return result or f"任务状态为 {state_value}"
+
+        for subtask in getattr(current_task, "subtasks", None) or []:
+            failure = visit(subtask)
+            if failure:
+                return failure
+        return None
+
+    return visit(task)
 
 
 # 默认环境变量模板
@@ -345,6 +581,11 @@ def run_owl(question: str, example_module: str) -> Tuple[str, str, str]:
                 "❌ 错误: 不支持的模块",
             )
 
+        api_key_error = get_api_key_error(example_module)
+        if api_key_error:
+            logging.error(api_key_error)
+            return (api_key_error, "0", f"❌ 配置错误: 缺少有效的 API Key")
+
         # 动态导入目标模块
         module_path = f"examples.{example_module}"
         try:
@@ -361,16 +602,53 @@ def run_owl(question: str, example_module: str) -> Tuple[str, str, str]:
             logging.error(f"导入模块 {module_path} 时发生错误: {str(e)}")
             return (f"导入模块时发生错误: {module_path}", "0", f"❌ 错误: {str(e)}")
 
-        # 检查是否包含construct_society函数
-        if not hasattr(module, "construct_society"):
-            logging.error(f"模块 {module_path} 中未找到 construct_society 函数")
+        # 当前示例使用 Workforce 接口；同时保留对旧 Society 示例的兼容。
+        if not hasattr(module, "construct_workforce") and not hasattr(
+            module, "construct_society"
+        ):
+            logging.error(f"模块 {module_path} 中未找到可用的构建函数")
             return (
-                f"模块 {module_path} 中未找到 construct_society 函数",
+                f"模块 {module_path} 中未找到 construct_workforce 或 construct_society 函数",
                 "0",
                 "❌ 错误: 模块接口不兼容",
             )
 
-        # 构建社会模拟
+        # 优先运行当前版本的 Workforce 示例。
+        if hasattr(module, "construct_workforce"):
+            try:
+                logging.info("正在构建 Workforce...")
+                workforce = module.construct_workforce()
+                step_timeout = configure_workforce_timeouts(workforce)
+                logging.info("Agent 单步超时设置为 %.0f 秒", step_timeout)
+                optimized_prompt = build_optimized_task_prompt(question)
+                processed_task = workforce.process_task(Task(content=optimized_prompt))
+                answer = clean_workforce_answer(processed_task.result)
+                token_usage = collect_workforce_token_usage(processed_task)
+                token_summary = format_workforce_token_usage(token_usage)
+                failure = find_workforce_failure(processed_task)
+                if failure:
+                    failure = clean_workforce_answer(failure)
+                    failure = failure.replace(
+                        "Task processing failed", "任务处理失败，请稍后重试"
+                    )
+                    logging.error("Workforce 任务失败: %s", failure)
+                    return (
+                        f"任务执行失败：{failure}",
+                        token_summary,
+                        "❌ 错误: Workforce 子任务失败",
+                    )
+                logging.info("Workforce 运行完成")
+                logging.info("Workforce 令牌统计: %s", token_summary)
+                return (answer, token_summary, "✅ 成功完成")
+            except Exception as e:
+                logging.error(f"运行 Workforce 时发生错误: {str(e)}")
+                return (
+                    f"运行 Workforce 时发生错误: {str(e)}",
+                    "0",
+                    f"❌ 错误: 运行失败 - {str(e)}",
+                )
+
+        # 兼容旧版本的 Society 示例。
         try:
             logging.info("正在构建社会模拟...")
             society = module.construct_society(question)
@@ -778,86 +1056,183 @@ def create_ui():
             logging.error(f"清空日志文件时出错: {str(e)}")
             return ""
 
+    def conversation_choices(user):
+        if not user:
+            return []
+        return [(item["title"], item["id"]) for item in USER_STORE.list_conversations(user["id"])]
+
+    def sign_in(username, password, register=False):
+        try:
+            user = USER_STORE.register(username, password) if register else USER_STORE.authenticate(username, password)
+            is_admin = user["role"] == "admin"
+            verb = "注册成功，已登录" if register else "已登录"
+            return (
+                user,
+                f"{verb}：**{user['username']}**（{'管理员' if is_admin else '用户'}）",
+                f"**{user['username']}** · {'管理员' if is_admin else '普通用户'}",
+                gr.update(choices=conversation_choices(user), value=None),
+                gr.update(visible=is_admin),
+                gr.update(visible=is_admin),
+                gr.update(visible=False),
+                gr.update(visible=True),
+                gr.update(visible=True),
+            )
+        except Exception as exc:
+            return None, f"{'注册' if register else '登录'}失败：{exc}", "未登录", gr.update(choices=[], value=None), gr.update(visible=False), gr.update(visible=False), gr.update(visible=True), gr.update(visible=False), gr.update(visible=False)
+
+    def logout_user():
+        return None, "", "未登录", gr.update(choices=[], value=None), None, gr.update(visible=False), gr.update(visible=False), gr.update(visible=True), gr.update(visible=False), gr.update(visible=False)
+
+    def load_conversation(conversation_id, user):
+        if not conversation_id or not user:
+            return "", "运行完成后，最终结果将在这里显示。", "暂无对话记录。", None
+        try:
+            messages = USER_STORE.get_messages(conversation_id, user["id"], limit=30)
+            last_question = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
+            last_answer = next((m["content"] for m in reversed(messages) if m["role"] == "assistant"), "")
+            transcript = "\n\n".join(
+                f"### {'👤 用户' if m['role'] == 'user' else '🤖 助手'}\n{m['content']}" for m in messages
+            )
+            return last_question, last_answer or "暂无最终结果。", transcript or "暂无对话记录。", conversation_id
+        except Exception as exc:
+            return "", f"加载失败：{exc}", "", None
+
+    def admin_refresh(user):
+        try:
+            rows, summary = USER_STORE.admin_overview(user)
+            return rows, summary
+        except Exception as exc:
+            return [], f"无法读取：{exc}"
+
+    def admin_set_active(user, username, active):
+        try:
+            USER_STORE.set_user_active(user, username, active)
+            rows, summary = USER_STORE.admin_overview(user)
+            return rows, f"{'已启用' if active else '已停用'} {username}。{summary}"
+        except Exception as exc:
+            return gr.update(), f"操作失败：{exc}"
+
     # 创建一个实时日志更新函数
-    def process_with_live_logs(question, module_name):
-        """处理问题并实时更新日志"""
+    def process_with_live_logs(question, module_name, user, conversation_id):
+        """处理问题并实时更新日志，同时持久化用户会话。"""
         global CURRENT_PROCESS
+        if not user:
+            yield "请先登录或注册账号。", "0", "<span class='status-indicator status-error'></span> 未登录", "登录后才能运行任务。", gr.update(), None
+            return
+        if not question or not question.strip():
+            yield "请输入问题。", "0", "", "", gr.update(), conversation_id
+            return
 
-        # 清空日志文件
+        if not conversation_id:
+            conversation_id = USER_STORE.create_conversation(user["id"], question.strip()[:60], module_name)
+        previous = USER_STORE.get_messages(conversation_id, user["id"], limit=12)
+        USER_STORE.add_message(conversation_id, user["id"], "user", question.strip())
+        contextual_question = question.strip()
+        if previous:
+            memory = "\n\n".join(f"{'用户' if item['role'] == 'user' else '助手'}：{item['content']}" for item in previous)
+            contextual_question = f"以下是当前用户在本会话中的历史，请继续上下文：\n\n{memory}\n\n当前问题：{question.strip()}"
+
         clear_log_file()
-
-        # 创建一个后台线程来处理问题
         result_queue = queue.Queue()
 
         def process_in_background():
             try:
-                result = run_owl(question, module_name)
-                result_queue.put(result)
-            except Exception as e:
-                result_queue.put((f"发生错误: {str(e)}", "0", f"❌ 错误: {str(e)}"))
+                result_queue.put(run_owl(contextual_question, module_name))
+            except Exception as exc:
+                result_queue.put((f"发生错误: {exc}", "0", f"❌ 错误: {exc}"))
 
-        # 启动后台处理线程
         bg_thread = threading.Thread(target=process_in_background)
-        CURRENT_PROCESS = bg_thread  # 记录当前进程
+        CURRENT_PROCESS = bg_thread
         bg_thread.start()
-
-        # 在等待处理完成的同时，每秒更新一次日志
         while bg_thread.is_alive():
-            # 更新对话记录显示
-            logs2 = get_latest_logs(100, LOG_QUEUE)
-
-            # 始终更新状态
-            yield (
-                "0",
-                "<span class='status-indicator status-running'></span> 处理中...",
-                logs2,
-            )
-
+            yield "任务正在处理中，请稍候……", "0", "<span class='status-indicator status-running'></span> 处理中...", get_latest_logs(100, LOG_QUEUE), gr.update(), conversation_id
             time.sleep(1)
 
-        # 处理完成，获取结果
         if not result_queue.empty():
-            result = result_queue.get()
-            answer, token_count, status = result
-
-            # 最后一次更新对话记录
-            logs2 = get_latest_logs(100, LOG_QUEUE)
-
-            # 根据状态设置不同的指示器
-            if "错误" in status:
-                status_with_indicator = (
-                    f"<span class='status-indicator status-error'></span> {status}"
-                )
-            else:
-                status_with_indicator = (
-                    f"<span class='status-indicator status-success'></span> {status}"
-                )
-
-            yield token_count, status_with_indicator, logs2
+            answer, token_count, status = result_queue.get()
+            match = re.search(r"([\d,]+)\s*Tokens", str(token_count), re.IGNORECASE)
+            tokens = int(match.group(1).replace(",", "")) if match else 0
+            USER_STORE.add_message(conversation_id, user["id"], "assistant", answer, tokens)
+            indicator = "status-error" if "错误" in status else "status-success"
+            yield answer, token_count, f"<span class='status-indicator {indicator}'></span> {status}", get_latest_logs(100, LOG_QUEUE), gr.update(choices=conversation_choices(user), value=conversation_id), conversation_id
         else:
-            logs2 = get_latest_logs(100, LOG_QUEUE)
-            yield (
-                "0",
-                "<span class='status-indicator status-error'></span> 已终止",
-                logs2,
-            )
+            yield "任务已终止，未生成结果。", "0", "<span class='status-indicator status-error'></span> 已终止", get_latest_logs(100, LOG_QUEUE), gr.update(), conversation_id
 
     with gr.Blocks() as app:
-        gr.Markdown(
+        auth_state = gr.State(None)
+        conversation_state = gr.State(None)
+        with gr.Group(visible=True, elem_id="auth-gate", elem_classes="auth-gate") as auth_gate:
+            with gr.Column(elem_classes="auth-card"):
+                gr.HTML(
+                    """
+                    <div class="auth-brand">
+                      <div class="auth-logo">🦉</div>
+                      <div><h1>登录 OWL</h1><p>多智能体协作工作台</p></div>
+                    </div>
+                    """
+                )
+                username_input = gr.Textbox(label="用户名", placeholder="3-32 位字母、数字或下划线")
+                password_input = gr.Textbox(label="密码", type="password", placeholder="至少 8 位")
+                with gr.Row():
+                    login_button = gr.Button("登录", variant="primary")
+                    register_button = gr.Button("注册新账号")
+                auth_status = gr.Markdown("")
+        hero_view = gr.HTML(
             """
-                # 🦉 OWL 多智能体协作系统
-
-                基于CAMEL框架开发的先进多智能体协作系统，旨在通过智能体协作解决复杂问题。
-
-                可以通过修改本地脚本自定义模型和工具。
-                
-                本网页应用目前处于测试阶段，仅供演示和测试使用，尚未推荐用于生产环境。
-                """
+            <header class="app-hero">
+              <div class="brand-mark" role="img" aria-label="OWL 猫头鹰标志">🦉</div>
+              <div>
+                <div class="eyebrow">MULTI-AGENT WORKSPACE</div>
+                <h1>让智能体协作完成复杂任务</h1>
+                <p>选择模型，描述目标，实时查看执行过程并获取最终结果。</p>
+              </div>
+              <div class="hero-badge">实验环境</div>
+            </header>
+            """,
+            visible=False,
         )
 
         # 添加自定义CSS
         gr.HTML("""
             <style>
+            #auth-gate, .auth-gate {
+                position: static !important;
+                min-height: 0 !important;
+                height: auto !important;
+                padding: 0 !important;
+                background: transparent !important;
+                border: 0 !important;
+            }
+            #auth-gate::before {
+                content: "";
+                position: fixed;
+                inset: 0;
+                z-index: 9997;
+                background:
+                    radial-gradient(circle at 20% 15%, rgba(59,130,246,.12), transparent 32%),
+                    radial-gradient(circle at 82% 84%, rgba(99,102,241,.10), transparent 30%),
+                    #f6f8fc;
+            }
+            .auth-card {
+                position: fixed !important;
+                left: 50% !important;
+                top: 50% !important;
+                z-index: 9999 !important;
+                transform: translate(-50%, -50%) !important;
+                width: min(560px, calc(100vw - 40px)) !important;
+                max-width: 560px !important;
+                padding: 48px !important;
+                border: 1px solid #dbe3ef !important;
+                border-radius: 28px !important;
+                background: rgba(255,255,255,.96) !important;
+                box-shadow: 0 24px 70px rgba(15,23,42,.14) !important;
+            }
+            .auth-brand { display:flex; align-items:center; gap:20px; margin-bottom:26px; }
+            .auth-brand h1 { margin:0; color:#0f172a; font-size:34px; }
+            .auth-brand p { margin:7px 0 0; color:#64748b; font-size:16px; }
+            .auth-logo { display:grid; place-items:center; width:72px; height:72px; border-radius:20px; background:#111827; font-size:38px; box-shadow:0 12px 26px rgba(15,23,42,.2); }
+            .auth-card input { min-height: 50px !important; font-size: 16px !important; }
+            .auth-card button { min-height: 50px !important; font-size: 17px !important; font-weight: 700 !important; }
             /* 聊天容器样式 */
             .chat-container .chatbot {
                 height: 500px;
@@ -1057,31 +1432,224 @@ def create_ui():
                 50% { opacity: 0.5; }
                 100% { opacity: 1; }
             }
+
+            :root {
+                --owl-ink: #172033;
+                --owl-muted: #68738a;
+                --owl-line: #e6eaf1;
+                --owl-card: rgba(255, 255, 255, 0.94);
+                --owl-blue: #356df3;
+                --owl-blue-dark: #2457d6;
+            }
+
+            html, body, #root {
+                width: 100% !important;
+                max-width: none !important;
+                margin: 0 !important;
+                background: #f4f6fa !important;
+            }
+            .gradio-container {
+                width: 100% !important;
+                max-width: none !important;
+                margin: 0 !important;
+                padding: 24px 24px 40px !important;
+                color: var(--owl-ink) !important;
+                font-size: 16px !important;
+            }
+            .gradio-container > .main,
+            .gradio-container > div {
+                width: 100% !important;
+                max-width: none !important;
+            }
+            .app-hero {
+                display: grid;
+                grid-template-columns: 52px minmax(0, 1fr) auto;
+                gap: 18px;
+                align-items: center;
+                margin-bottom: 24px;
+                padding: 6px 2px 22px;
+                border-bottom: 1px solid var(--owl-line);
+            }
+            .brand-mark {
+                width: 52px; height: 52px; display: grid; place-items: center;
+                border-radius: 16px; color: #fff !important; background: #172033;
+                font-size: 27px !important; font-weight: 800; letter-spacing: .06em;
+                box-shadow: 0 8px 22px rgba(23, 32, 51, .16);
+            }
+            .app-hero h1 { margin: 2px 0 5px; font-size: 30px; line-height: 1.18; letter-spacing: -.03em; }
+            .app-hero p { margin: 0; color: var(--owl-muted); font-size: 15px; }
+            .eyebrow { color: var(--owl-blue); font-size: 12px; font-weight: 750; letter-spacing: .12em; }
+            .hero-badge {
+                padding: 7px 11px; border: 1px solid #d9e2ff; border-radius: 999px;
+                color: #315cc7; background: #eef3ff; font-size: 13px; font-weight: 650;
+            }
+            .workspace-grid {
+                gap: 22px !important;
+                align-items: stretch !important;
+                flex-wrap: nowrap !important;
+            }
+            .history-sidebar {
+                flex: 0 0 238px !important;
+                width: 238px !important;
+                min-width: 238px !important;
+                padding: 18px 14px !important;
+                border: 1px solid var(--owl-line) !important;
+                border-radius: 18px !important;
+                background: #eef1f6 !important;
+                box-shadow: 0 10px 34px rgba(30, 43, 72, .05) !important;
+            }
+            .sidebar-brand {
+                display: flex; align-items: center; gap: 10px;
+                padding: 3px 6px; font-size: 18px; color: var(--owl-ink);
+            }
+            .sidebar-brand span { font-size: 24px; }
+            .sidebar-caption { padding: 0 6px 16px; color: var(--owl-muted); font-size: 13px; }
+            .new-chat-button {
+                min-height: 42px !important; margin-bottom: 14px !important;
+                border: 1px solid #d9dee8 !important; border-radius: 11px !important;
+                background: #fff !important; color: var(--owl-ink) !important;
+                font-weight: 650 !important; text-align: left !important;
+            }
+            .history-title { padding: 2px 7px 4px !important; color: #737e92 !important; }
+            .history-list { border: 0 !important; background: transparent !important; }
+            .history-list > div { gap: 4px !important; }
+            .history-list label {
+                min-width: 0 !important; padding: 9px 10px !important;
+                border-radius: 9px !important; background: transparent !important;
+                font-size: 14px !important; font-weight: 500 !important;
+            }
+            .history-list label:hover { background: #e2e6ed !important; }
+            .history-list label span:last-child {
+                display: block !important; overflow: hidden !important;
+                white-space: nowrap !important; text-overflow: ellipsis !important;
+            }
+            .quick-prompt-list label {
+                margin-bottom: 5px !important;
+                border: 1px solid #dde2ea !important;
+                background: rgba(255, 255, 255, .72) !important;
+            }
+            .quick-prompt-list label span:last-child {
+                display: -webkit-box !important;
+                white-space: normal !important;
+                -webkit-line-clamp: 2;
+                -webkit-box-orient: vertical;
+                line-height: 1.45 !important;
+            }
+            .history-note { margin-top: auto !important; padding: 12px 7px 0 !important; color: #8a93a4 !important; font-size: 12px !important; }
+            .control-panel, .result-panel {
+                padding: 20px !important; border: 1px solid var(--owl-line) !important;
+                border-radius: 18px !important; background: var(--owl-card) !important;
+                box-shadow: 0 10px 34px rgba(30, 43, 72, .06) !important;
+            }
+            .control-panel {
+                flex: 0 0 340px !important;
+                width: 340px !important;
+                min-width: 340px !important;
+            }
+            .result-panel {
+                flex: 1 1 0 !important;
+                width: auto !important;
+                min-width: 0 !important;
+            }
+            .control-panel label span, .result-panel label span { font-size: 14px !important; font-weight: 650 !important; }
+            .control-panel textarea, .control-panel input, .control-panel select {
+                border-color: var(--owl-line) !important; border-radius: 12px !important;
+                background: #fbfcfe !important; font-size: 15px !important;
+            }
+            .control-panel button.primary {
+                min-height: 48px !important; border-radius: 12px !important;
+                border: 0 !important; background: var(--owl-blue) !important;
+                font-size: 16px !important; font-weight: 700 !important;
+                box-shadow: 0 8px 18px rgba(53, 109, 243, .22) !important;
+            }
+            .control-panel button.primary:hover { background: var(--owl-blue-dark) !important; }
+            .final-result {
+                min-height: 150px; margin: 2px 0 18px !important; padding: 18px 20px !important;
+                border: 1px solid #dfe5ef !important; border-radius: 14px !important;
+                background: #fff !important; line-height: 1.72 !important;
+            }
+            .log-display {
+                min-height: 320px !important; max-height: 58vh !important; overflow-y: auto !important;
+                margin: 0 0 14px !important; padding: 18px !important; border: 0 !important;
+                border-radius: 14px !important; background: #f7f8fb !important;
+                color: #344058 !important; font-size: 14px !important;
+            }
+            .env-manager-container { background: transparent !important; padding: 6px 0 !important; }
+            .footer { display: none !important; }
+            @media (max-width: 1100px) {
+                .gradio-container { padding: 18px 16px 32px !important; }
+                .app-hero { grid-template-columns: 46px 1fr; }
+                .brand-mark { width: 46px; height: 46px; border-radius: 14px; }
+                .app-hero h1 { font-size: 24px; }
+                .hero-badge { display: none; }
+                .workspace-grid {
+                    flex-direction: column !important;
+                    flex-wrap: nowrap !important;
+                }
+                .history-sidebar, .control-panel, .result-panel {
+                    width: 100% !important;
+                    min-width: 0 !important;
+                    flex-basis: auto !important;
+                }
+                .history-sidebar { max-height: 280px; overflow-y: auto; }
+            }
             </style>
             """)
 
-        with gr.Row():
-            with gr.Column(scale=0.5):
+        with gr.Row(visible=False, elem_classes="workspace-grid") as workspace_view:
+            with gr.Column(scale=2, elem_classes="history-sidebar"):
+                gr.HTML(
+                    """
+                    <div class="sidebar-brand"><span>🦉</span><strong>OWL</strong></div>
+                    <div class="sidebar-caption">多智能体工作台</div>
+                    """
+                )
+                gr.Markdown("#### 当前账号")
+                sidebar_auth_status = gr.Markdown("未登录")
+                logout_button = gr.Button("退出登录")
+                new_chat_button = gr.Button(
+                    "＋ 新建会话", variant="secondary", elem_classes="new-chat-button"
+                )
+                gr.Markdown("#### 快捷任务", elem_classes="history-title")
+                quick_prompt_selector = gr.Radio(
+                    choices=QUICK_PROMPTS,
+                    label=None,
+                    show_label=False,
+                    elem_classes=["history-list", "quick-prompt-list"],
+                )
+                gr.Markdown("#### 最近会话", elem_classes="history-title")
+                history_selector = gr.Radio(
+                    choices=[],
+                    label=None,
+                    show_label=False,
+                    elem_classes="history-list",
+                )
+                gr.Markdown(
+                    "会话按账号隔离并持久保存。",
+                    elem_classes="history-note",
+                )
+
+            with gr.Column(scale=4, elem_classes="control-panel"):
                 question_input = gr.Textbox(
                     lines=5,
                     placeholder="请输入您的问题...",
                     label="问题",
                     elem_id="question_input",
-                    value="打开百度搜索，总结一下camel-ai的camel框架的github star、fork数目等，并把数字用plot包写成python文件保存到本地，并运行生成的python文件。",
+                    value="使用 Python 生成一份包含 7 天模拟销售额的 CSV，计算总销售额和日均销售额，生成柱状图，并将脚本、CSV 和 PNG 保存到本地。",
                 )
 
                 # 增强版模块选择下拉菜单
                 # 只包含MODULE_DESCRIPTIONS中定义的模块
                 module_dropdown = gr.Dropdown(
                     choices=list(MODULE_DESCRIPTIONS.keys()),
-                    value="run_qwen_zh",
+                    value="run_qwen",
                     label="选择功能模块",
                     interactive=True,
                 )
 
                 # 模块描述文本框
                 module_description = gr.Textbox(
-                    value=MODULE_DESCRIPTIONS["run_qwen_zh"],
+                    value=MODULE_DESCRIPTIONS["run_qwen"],
                     label="模块描述",
                     interactive=False,
                     elem_classes="module-info",
@@ -1100,15 +1668,6 @@ def create_ui():
                     label="令牌计数", interactive=False, elem_classes="token-count"
                 )
 
-                # 示例问题
-                examples = [
-                    "打开百度搜索，总结一下camel-ai的camel框架的github star、fork数目等，并把数字用plot包写成python文件保存到本地，并运行生成的python文件。",
-                    "浏览亚马逊并找出一款对程序员有吸引力的产品。请提供产品名称和价格",
-                    "写一个hello world的python文件，保存到本地",
-                ]
-
-                gr.Examples(examples=examples, inputs=question_input)
-
                 gr.HTML("""
                         <div class="footer" id="about">
                             <h3>关于 OWL 多智能体协作系统</h3>
@@ -1118,8 +1677,14 @@ def create_ui():
                         </div>
                     """)
 
-            with gr.Tabs():  # 设置对话记录为默认选中的标签页
+            with gr.Tabs(elem_classes="result-panel"):  # 设置对话记录为默认选中的标签页
                 with gr.TabItem("对话记录"):
+                    gr.Markdown("### 最终结果")
+                    final_result_output = gr.Markdown(
+                        value="运行完成后，最终结果将在这里显示。",
+                        elem_classes="final-result",
+                    )
+                    gr.Markdown("### 执行过程")
                     # 添加对话记录显示区域
                     with gr.Group():
                         log_display2 = gr.Markdown(
@@ -1134,7 +1699,7 @@ def create_ui():
                         )
                         clear_logs_button2 = gr.Button("清空记录", variant="secondary")
 
-                with gr.TabItem("环境变量管理", id="env-settings"):
+                with gr.TabItem("环境变量管理", id="env-settings", visible=False) as env_tab:
                     with gr.Group(elem_classes="env-manager-container"):
                         gr.Markdown("""
                             ## 环境变量管理
@@ -1164,7 +1729,7 @@ def create_ui():
                                         ],  # 将最后一列设置为html类型以支持链接
                                         row_count=10,  # 增加行数，以便添加新变量
                                         col_count=(3, "fixed"),
-                                        value=update_env_table,
+                                        value=[],
                                         label="API密钥和环境变量",
                                         interactive=True,  # 设置为可交互，允许直接编辑
                                         elem_classes="env-table",
@@ -1209,16 +1774,95 @@ def create_ui():
                         fn=save_env_table_changes,
                         inputs=[env_table],
                         outputs=[env_status],
-                    ).then(fn=update_env_table, outputs=[env_table])
+                        api_name=False,
+                    ).then(fn=update_env_table, outputs=[env_table], api_name=False)
 
-                    refresh_button.click(fn=update_env_table, outputs=[env_table])
+                    refresh_button.click(fn=update_env_table, outputs=[env_table], api_name=False)
+
+                with gr.TabItem("管理后台", visible=False) as admin_tab:
+                    gr.Markdown("## 用户与用量管理")
+                    admin_summary = gr.Markdown("仅管理员可查看。")
+                    admin_table = gr.Dataframe(
+                        headers=["用户名", "角色", "状态", "会话数", "Tokens"],
+                        datatype=["str", "str", "str", "number", "number"],
+                        interactive=False,
+                    )
+                    admin_refresh_button = gr.Button("刷新用户列表")
+                    admin_target = gr.Textbox(label="目标用户名")
+                    with gr.Row():
+                        admin_enable_button = gr.Button("启用用户")
+                        admin_disable_button = gr.Button("停用用户", variant="stop")
 
         # 设置事件处理
         run_button.click(
             fn=process_with_live_logs,
-            inputs=[question_input, module_dropdown],
-            outputs=[token_count_output, status_output, log_display2],
+            inputs=[question_input, module_dropdown, auth_state, conversation_state],
+            outputs=[
+                final_result_output,
+                token_count_output,
+                status_output,
+                log_display2,
+                history_selector,
+                conversation_state,
+            ],
         )
+
+        history_selector.change(
+            fn=load_conversation,
+            inputs=[history_selector, auth_state],
+            outputs=[question_input, final_result_output, log_display2, conversation_state],
+        )
+
+        quick_prompt_selector.change(
+            fn=lambda selected: selected or "",
+            inputs=[quick_prompt_selector],
+            outputs=[question_input],
+        )
+
+        new_chat_button.click(
+            fn=lambda: (
+                "",
+                "运行完成后，最终结果将在这里显示。",
+                "",
+                "<span class='status-indicator status-success'></span> 已就绪",
+                "暂无对话记录。",
+                None,
+                None,
+                None,
+            ),
+            outputs=[
+                question_input,
+                final_result_output,
+                token_count_output,
+                status_output,
+                log_display2,
+                history_selector,
+                quick_prompt_selector,
+                conversation_state,
+            ],
+        )
+
+        auth_outputs = [auth_state, auth_status, sidebar_auth_status, history_selector, env_tab, admin_tab, auth_gate, hero_view, workspace_view]
+        login_button.click(
+            fn=lambda username, password: sign_in(username, password, False),
+            inputs=[username_input, password_input],
+            outputs=auth_outputs,
+            api_name=False,
+        )
+        register_button.click(
+            fn=lambda username, password: sign_in(username, password, True),
+            inputs=[username_input, password_input],
+            outputs=auth_outputs,
+            api_name=False,
+        )
+        logout_button.click(
+            fn=logout_user,
+            outputs=[auth_state, auth_status, sidebar_auth_status, history_selector, conversation_state, env_tab, admin_tab, auth_gate, hero_view, workspace_view],
+            api_name=False,
+        )
+        admin_refresh_button.click(fn=admin_refresh, inputs=[auth_state], outputs=[admin_table, admin_summary], api_name=False)
+        admin_enable_button.click(fn=lambda user, name: admin_set_active(user, name, True), inputs=[auth_state, admin_target], outputs=[admin_table, admin_summary], api_name=False)
+        admin_disable_button.click(fn=lambda user, name: admin_set_active(user, name, False), inputs=[auth_state, admin_target], outputs=[admin_table, admin_summary], api_name=False)
 
         # 模块选择更新描述
         module_dropdown.change(
