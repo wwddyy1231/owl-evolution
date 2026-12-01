@@ -220,7 +220,12 @@ class DocumentProcessingToolkit(BaseToolkit):
     @retry_on_error()
     def _extract_webpage_content(self, url: str) -> str:
         api_key = os.getenv("FIRECRAWL_API_KEY")
-        if api_key is not None:
+        normalized_key = (api_key or "").strip().strip("'\"").lower()
+        placeholder_markers = ("your_key", "your-key", "your_api_key", "xxx")
+        has_valid_firecrawl_key = bool(normalized_key) and not any(
+            marker in normalized_key for marker in placeholder_markers
+        )
+        if has_valid_firecrawl_key:
             from firecrawl import FirecrawlApp
 
             # Initialize the FirecrawlApp with your API key
@@ -239,7 +244,8 @@ class DocumentProcessingToolkit(BaseToolkit):
             return str(data["data"][0]["markdown"])
         else:
             logger.warning(
-                "Firecrawl API key is not set. Use crawl4ai to extract the content of the webpage."
+                "Firecrawl API key is missing or is a placeholder. "
+                "Using Crawl4AI to extract webpage content."
             )
             return self._extract_webpage_content_with_crawl4ai(url)
 

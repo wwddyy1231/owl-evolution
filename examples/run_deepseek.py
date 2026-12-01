@@ -79,13 +79,14 @@ def construct_agent_list() -> List[Dict[str, Any]]:
     excel_toolkit = ExcelToolkit()
 
     web_agent = ChatAgent(
-        """You are a helpful assistant that can search the web, extract webpage content, and provide relevant information to solve the given task.
+        """You are a helpful assistant that can search the web and use search-result summaries to provide relevant information.
 Keep in mind that:
 - Do not be overly confident in your own knowledge. Searching can provide a broader perspective and help validate existing knowledge.
 - If one way fails to provide an answer, try other ways or methods. The answer does exist.
 - When looking for specific numerical values (e.g., dollar amounts), prioritize reliable sources.
 - When solving tasks that require web searches, check Wikipedia first before exploring other websites.
 - In your response, you should mention the urls you have visited and processed.
+- You may attempt to extract at most one promising target webpage. If extraction fails, immediately use reliable search-result summaries instead of trying more pages.
 
 Here are some tips that help you perform web search:
 - Never add too many keywords in your search query!
