@@ -1,3 +1,9 @@
+> **This repository adds OWL Evolution on top of OWL.**
+> Durable execution (CP1–CP5 checkpoints, crash recovery, tool ledger) and adaptive workforce
+> (hard-constraint filtering, versioned scoring, Top-K candidate scope) around CAMEL `0.2.84`.
+> New code: [`owl/evolution/`](owl/evolution) · Docs: [`docs/`](docs) · Tests: [`tests/evolution/`](tests/evolution).
+> **Start here → [EVOLUTION.md](EVOLUTION.md)**. The upstream OWL README follows below unchanged.
+
 <div align="center">
 
 </div>
@@ -604,6 +610,20 @@ python owl/webapp.py
 # Start the Japanese version
 python owl/webapp_jp.py
 ```
+
+### Windows: isolated Web UI environment
+
+To keep an existing project environment unchanged, create a separate environment for the Web UI and install its pinned dependencies:
+
+```powershell
+$env:UV_PROJECT_ENVIRONMENT = Join-Path $env:LOCALAPPDATA "owl-webui-venv"
+uv sync --project . --python 3.12 --locked
+$python = Join-Path $env:UV_PROJECT_ENVIRONMENT "Scripts\python.exe"
+& $python -m playwright install chromium
+& $python .\owl\webapp_zh.py
+```
+
+Install Chromium once to enable Crawl4AI webpage extraction. Configure the required model API keys in the UI before submitting agent tasks.
 
 ## Features
 

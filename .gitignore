@@ -49,6 +49,17 @@ temp/
 # Project specific
 owl/data
 owl/tmp
+owl/.runtime_tmp/
+sales_task/
+camel_working_dir/
+pytest-cache-files-*/
+
+# Local scratch / personal files (not part of the project)
+hello.py
+make_hello.py
+resume/
+简历-*.md
+个人简历*
 owl/.env
 owl/utils/__pycache__/
 
